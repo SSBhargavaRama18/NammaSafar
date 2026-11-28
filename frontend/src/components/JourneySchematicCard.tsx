@@ -76,7 +76,6 @@ interface JourneySchematicCardProps {
   scheduleNote: string;
   nearbyAlternatives?: NearbyAlternative[];
   onSelectNearbyAlternative?: (alt: NearbyAlternative) => void;
-  onRunPresetPlan: (originName: string, originId: string, destName: string, destId: string) => void;
 }
 
 export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
@@ -114,7 +113,6 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   scheduleNote,
   nearbyAlternatives = [],
   onSelectNearbyAlternative,
-  onRunPresetPlan,
 }) => {
   const strings = getLanguageConfig(language);
   const [expandedStops, setExpandedStops] = useState<boolean>(true);
@@ -346,100 +344,17 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   );
 
   if (routes.length === 0) {
+    if (!recoveryMode && nearbyAlternatives.length === 0) {
+      return null;
+    }
     return (
       <section className="tactile-card" style={{ overflow: 'hidden' }}>
         {recoveryMode && renderAmberRecoveryBanner()}
-
-        <div style={{ padding: 26, display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span style={{ width: 40, height: 40, borderRadius: 12, background: '#EFECE6', color: '#0F766E', display: 'grid', placeItems: 'center' }}>
-              <Bus size={20} />
-            </span>
-            <div>
-              <div className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: '#0F766E', letterSpacing: '0.06em' }}>
-                REAL-SCHEDULE GTFS PLANNER READY
-              </div>
-              <h3 className="font-display" style={{ margin: '2px 0 0', fontSize: 19, fontWeight: 700 }}>
-                {recoveryMode
-                  ? 'Select your current stop to calculate a live recovery route'
-                  : 'Speak your journey above, or enter your stops'}
-              </h3>
-            </div>
+        {nearbyAlternatives.length > 0 && (
+          <div style={{ padding: 20 }}>
+            {renderNearbyAlternativesBox(true)}
           </div>
-
-          <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.55, color: '#4A5056' }}>
-            NammaSafar queries your local BMTC SQLite GTFS schedule for direct, transfer, and opposite-platform bus routes, stop platforms, and estimated adult rupee fares.
-          </p>
-
-          {!recoveryMode && error && (
-            <div className="error-banner">
-              <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {renderNearbyAlternativesBox(true)}
-
-          {!recoveryMode && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-              <button
-                type="button"
-                onClick={() =>
-                  onRunPresetPlan(
-                    'Kempegowda Bus Station(Majestic/KBS)',
-                    'ZL5yEBlN',
-                    'Electronic City',
-                    '5X5TGqzP',
-                  )
-                }
-                style={{
-                  borderRadius: 11,
-                  border: '1px solid #E6E2D8',
-                  background: '#FAF8F4',
-                  padding: '9px 13px',
-                  fontSize: 12,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  color: '#111315',
-                }}
-              >
-                <span className="bus-badge-pill" style={{ fontSize: 11, padding: '2px 7px' }}>Direct</span>
-                <span>Majestic → Electronic City</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  onRunPresetPlan(
-                    'Yeshwanthapura Bus Station',
-                    'NM2mMltk',
-                    'White field Bus Stand',
-                    'Bv2Ha4s7',
-                  )
-                }
-                style={{
-                  borderRadius: 11,
-                  border: '1px solid #E6E2D8',
-                  background: '#FAF8F4',
-                  padding: '9px 13px',
-                  fontSize: 12,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  color: '#111315',
-                }}
-              >
-                <span className="bus-badge-pill amber" style={{ fontSize: 11, padding: '2px 7px' }}>1-Change</span>
-                <span>Yeshwanthpur → Whitefield</span>
-              </button>
-            </div>
-          )}
-        </div>
+        )}
       </section>
     );
   }

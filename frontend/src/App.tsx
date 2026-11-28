@@ -701,7 +701,7 @@ export default function App() {
             rrQuery: hindiCheck.rrQuery,
             heardLabel: `“${hindiCheck.heardPhrase}” खोजें`,
             rrLabel: hindiCheck.competingPhrases[0] && hindiCheck.rrQuery === hindiCheck.competingPhrases[0]
-              ? ( /आर|raj|rr/i.test(hindiCheck.rrQuery) ? 'आर आर नगर (RR Nagar) चुनें' : `“${hindiCheck.rrQuery}” चुनें` )
+              ? (/आर|raj|rr/i.test(hindiCheck.rrQuery) ? 'आर आर नगर (RR Nagar) चुनें' : `“${hindiCheck.rrQuery}” चुनें`)
               : 'आर आर नगर (RR Nagar) चुनें',
             recovery: activeRecovery,
           });
@@ -1416,393 +1416,393 @@ export default function App() {
         <main id="top" className="studio-main">
           <div>
             <div className="studio-grid">
-                {/* LEFT 5 COLUMNS: EDITORIAL HERO + MANUAL JOURNEY PLANNER */}
-                <div className="studio-left-col">
-                  <div className="hero-block">
-                    <div className="hero-eyebrow">
-                      <Sparkles size={14} />
-                      <span>{currentLanguage.heroEyebrow}</span>
+              {/* LEFT 5 COLUMNS: EDITORIAL HERO + MANUAL JOURNEY PLANNER */}
+              <div className="studio-left-col">
+                <div className="hero-block">
+                  <div className="hero-eyebrow">
+                    <Sparkles size={14} />
+                    <span>{currentLanguage.heroEyebrow}</span>
+                  </div>
+
+                  <h1 className="hero-h1">
+                    <span>{currentLanguage.heroTitleLine1} </span>
+                    <span className="hero-accent">{currentLanguage.heroTitleAccent}</span>
+                    <span style={{ display: 'block', marginTop: 4 }}>{currentLanguage.heroTitleLine3}</span>
+                  </h1>
+
+                  <p className="hero-subtitle">{currentLanguage.heroSubtitle}</p>
+
+                  <div className="trust-badges">
+                    <span className="trust-pill">
+                      <ShieldCheck size={14} color="#0F766E" />
+                      Community BMTC GTFS
+                    </span>
+                    <span className="trust-pill">
+                      <Languages size={14} color="#E05A2B" />
+                      English · हिन्दी · ಕನ್ನಡ
+                    </span>
+                    <span className="trust-pill" style={{ color: '#0F766E' }}>
+                      <CheckCircle2 size={14} />
+                      Missed-Stop Recovery
+                    </span>
+                  </div>
+                </div>
+
+                {/* TACTILE MANUAL JOURNEY PLANNER TICKET */}
+                <section className="tactile-card" aria-label="Manual stop planner">
+                  <div className="ticket-form-header">
+                    <span className="font-mono-code" style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.06em', color: '#4A5056' }}>
+                      {currentLanguage.orManualEntry}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleReset}
+                      className="font-mono-code"
+                      style={{
+                        border: 0,
+                        background: 'transparent',
+                        borderRadius: 8,
+                        padding: '4px 9px',
+                        fontSize: 11,
+                        fontWeight: 700,
+                        color: '#787F87',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <RotateCcw size={12} />
+                      <span>Reset</span>
+                    </button>
+                  </div>
+
+                  <div className="ticket-form-body journey-fields">
+                    <div className="stops-pair-stack">
+                      {/* Starting Point / Current Stop */}
+                      <div className="autocomplete-field-wrap autocomplete-wrap">
+                        <div className="stop-well">
+                          <div className="stop-well-top">
+                            <label htmlFor="desktop-origin-input" className="stop-well-label" style={{ color: recoveryMode ? '#D97706' : '#0F766E' }}>
+                              ● {recoveryMode ? currentLanguage.currentStopLabel : currentLanguage.startingPoint}
+                            </label>
+                            {originStopId ? (
+                              <span className="selected-id-pill">Selected</span>
+                            ) : (
+                              <span className="font-mono-code" style={{ fontSize: 10, color: '#787F87' }}>GTFS STOP</span>
+                            )}
+                          </div>
+                          <div className="stop-input-row">
+                            <input
+                              id="desktop-origin-input"
+                              className="stop-input"
+                              value={origin}
+                              onFocus={() => setOriginFocused(true)}
+                              onBlur={() => window.setTimeout(() => setOriginFocused(false), 160)}
+                              onChange={(e) => {
+                                setOrigin(e.target.value);
+                                setOriginStopId(null);
+                                setAmbiguousOrigin([]);
+                              }}
+                              placeholder="e.g. Majestic, Indiranagar, Banashankari"
+                            />
+                          </div>
+                        </div>
+
+                        {originFocused && !originStopId && originSuggestions.length > 0 && (
+                          <div className="suggestions-dropdown" role="listbox" aria-label="Starting stop suggestions">
+                            {originSuggestions.map((item) => (
+                              <button
+                                key={item.stop_id}
+                                type="button"
+                                className="suggestion-item"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  setOrigin(item.display_name);
+                                  setOriginStopId(item.stop_id);
+                                  setOriginSuggestions([]);
+                                  setOriginFocused(false);
+                                  setAmbiguousOrigin([]);
+                                }}
+                              >
+                                <strong>
+                                  {item.stop_name}
+                                  {item.kannada_name && <em> ({item.kannada_name})</em>}
+                                </strong>
+                                <small>{formatStopMeta(item) || item.stop_id}</small>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleSwapStops}
+                        className="swap-fab"
+                        aria-label="Swap starting point and destination"
+                        title="Swap origin and destination"
+                      >
+                        <ArrowUpDown size={15} />
+                      </button>
+
+                      {/* Destination */}
+                      <div className="autocomplete-field-wrap autocomplete-wrap">
+                        <div className="stop-well dest">
+                          <div className="stop-well-top">
+                            <label htmlFor="desktop-dest-input" className="stop-well-label" style={{ color: '#E05A2B' }}>
+                              ◎ {currentLanguage.destinationPoint}
+                            </label>
+                            {destinationStopId ? (
+                              <span className="selected-id-pill">Selected</span>
+                            ) : (
+                              <span className="font-mono-code" style={{ fontSize: 10, color: '#787F87' }}>GTFS STOP</span>
+                            )}
+                          </div>
+                          <div className="stop-input-row">
+                            <MapPin size={15} color="#E05A2B" style={{ flexShrink: 0 }} />
+                            <input
+                              id="desktop-dest-input"
+                              className="stop-input"
+                              value={destination}
+                              onFocus={() => setDestFocused(true)}
+                              onBlur={() => window.setTimeout(() => setDestFocused(false), 160)}
+                              onChange={(e) => {
+                                setDestination(e.target.value);
+                                setDestinationStopId(null);
+                                setAmbiguousDest([]);
+                              }}
+                              placeholder="Where do you want to go?"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => startListening('destination')}
+                              title={
+                                origin.trim()
+                                  ? `Speak destination only (keep ${origin})`
+                                  : 'Speak destination'
+                              }
+                              aria-label="Speak destination only"
+                              style={{
+                                border: 0,
+                                background: listening && voiceTarget === 'destination' ? '#E05A2B' : 'transparent',
+                                color: listening && voiceTarget === 'destination' ? '#FFFFFF' : '#E05A2B',
+                                borderRadius: 8,
+                                width: 28,
+                                height: 28,
+                                display: 'grid',
+                                placeItems: 'center',
+                                cursor: 'pointer',
+                                flexShrink: 0,
+                              }}
+                            >
+                              <Mic size={14} />
+                            </button>
+                          </div>
+                        </div>
+
+                        {destFocused && !destinationStopId && destSuggestions.length > 0 && (
+                          <div className="suggestions-dropdown" role="listbox" aria-label="Destination stop suggestions">
+                            {destSuggestions.map((item) => (
+                              <button
+                                key={item.stop_id}
+                                type="button"
+                                className="suggestion-item"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  setDestination(item.display_name);
+                                  setDestinationStopId(item.stop_id);
+                                  setDestSuggestions([]);
+                                  setDestFocused(false);
+                                  setAmbiguousDest([]);
+                                }}
+                              >
+                                <strong>
+                                  {item.stop_name}
+                                  {item.kannada_name && <em> ({item.kannada_name})</em>}
+                                </strong>
+                                <small>{formatStopMeta(item) || item.stop_id}</small>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
 
-                    <h1 className="hero-h1">
-                      <span>{currentLanguage.heroTitleLine1} </span>
-                      <span className="hero-accent">{currentLanguage.heroTitleAccent}</span>
-                      <span style={{ display: 'block', marginTop: 4 }}>{currentLanguage.heroTitleLine3}</span>
-                    </h1>
+                    {/* Service Date (IST) & Common Depart At Or After Time */}
+                    <div className="date-schedule-grid">
+                      <div className="date-well">
+                        <label htmlFor="desktop-service-date">
+                          <Calendar size={12} color="#E05A2B" />
+                          <span>{currentLanguage.serviceDateLabel} (IST)</span>
+                        </label>
+                        <input
+                          id="desktop-service-date"
+                          type="date"
+                          value={serviceDate}
+                          onChange={(e) => handleServiceDateChange(e.target.value)}
+                          aria-label="Service date"
+                          className="date-input"
+                        />
+                      </div>
 
-                    <p className="hero-subtitle">{currentLanguage.heroSubtitle}</p>
+                      <div className="date-well">
+                        <label htmlFor="desktop-departure-time" style={{ justifyContent: 'space-between', width: '100%' }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <Clock size={12} color="#0F766E" />
+                            <span>{currentLanguage.departureTimeLabel}</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              departureTimeDirtyRef.current = false;
+                              setDepartureTime(getBengaluruCurrentHHMM());
+                            }}
+                            style={{ border: 0, background: 'transparent', padding: 0, fontSize: 10, fontWeight: 700, color: '#0F766E', cursor: 'pointer' }}
+                          >
+                            Now
+                          </button>
+                        </label>
+                        <input
+                          id="desktop-departure-time"
+                          type="time"
+                          value={departureTime}
+                          onChange={(e) => handleDepartureTimeChange(e.target.value)}
+                          aria-label="Depart at or after time"
+                          className="date-input"
+                        />
+                      </div>
+                    </div>
 
-                    <div className="trust-badges">
-                      <span className="trust-pill">
-                        <ShieldCheck size={14} color="#0F766E" />
-                        Community BMTC GTFS
+                    {/* Inline Ambiguous Stop Picker (409 AMBIGUOUS_STOP) */}
+                    {(ambiguousOrigin.length > 0 || ambiguousDest.length > 0) && (
+                      <div className="ambiguity-panel">
+                        {ambiguousOrigin.length > 0 && (
+                          <div className="ambiguity-group">
+                            <p className="font-mono-code" style={{ margin: 0, fontSize: 10.5, fontWeight: 700, color: '#92400E' }}>
+                              CHOOSE EXACT {recoveryMode ? 'CURRENT' : 'BOARDING'} STOP FOR “{origin}”
+                            </p>
+                            <div className="candidate-list">
+                              {ambiguousOrigin.map((cand) => (
+                                <button
+                                  key={cand.stop_id}
+                                  type="button"
+                                  className="candidate-card"
+                                  onClick={() => pickAmbiguousOrigin(cand)}
+                                >
+                                  <strong>{cand.stop_name}</strong>
+                                  <small>{formatStopMeta(cand) || `Stop ID: ${cand.stop_id}`}</small>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {ambiguousDest.length > 0 && (
+                          <div className="ambiguity-group">
+                            <p className="font-mono-code" style={{ margin: 0, fontSize: 10.5, fontWeight: 700, color: '#92400E' }}>
+                              CHOOSE EXACT DESTINATION STOP FOR “{destination}”
+                            </p>
+                            <div className="candidate-list">
+                              {ambiguousDest.map((cand) => (
+                                <button
+                                  key={cand.stop_id}
+                                  type="button"
+                                  className="candidate-card"
+                                  onClick={() => pickAmbiguousDestination(cand)}
+                                >
+                                  <strong>{cand.stop_name}</strong>
+                                  <small>{formatStopMeta(cand) || `Stop ID: ${cand.stop_id}`}</small>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {error && (
+                      <div className="error-banner">
+                        <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <span>{error}</span>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="cta-terracotta find-button"
+                      disabled={loading || (!origin.trim() && !originStopId) || (!destination.trim() && !destinationStopId)}
+                      onClick={() => void findRoute(origin, destination, recoveryMode, originStopId, destinationStopId)}
+                      style={{ width: '100%', padding: '13px 16px', fontSize: 14 }}
+                    >
+                      <span>
+                        {loading
+                          ? 'Finding routes…'
+                          : recoveryMode
+                            ? 'Find recovery route'
+                            : 'Find my bus route'}
                       </span>
-                      <span className="trust-pill">
-                        <Languages size={14} color="#E05A2B" />
-                        English · हिन्दी · ಕನ್ನಡ
-                      </span>
-                      <span className="trust-pill" style={{ color: '#0F766E' }}>
-                        <CheckCircle2 size={14} />
-                        Missed-Stop Recovery
+                      <ArrowRight size={17} />
+                    </button>
+
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderRadius: 11, background: '#FAF8F4', padding: '9px 12px', fontSize: 12, color: '#4A5056' }}>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                        <HelpCircle size={15} color="#0F766E" style={{ flexShrink: 0 }} />
+                        <span>Speak slowly or choose exact stops from suggestions.</span>
                       </span>
                     </div>
                   </div>
+                </section>
+              </div>
 
-                  {/* TACTILE MANUAL JOURNEY PLANNER TICKET */}
-                  <section className="tactile-card" aria-label="Manual stop planner">
-                    <div className="ticket-form-header">
-                      <span className="font-mono-code" style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.06em', color: '#4A5056' }}>
-                        {currentLanguage.orManualEntry}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleReset}
-                        className="font-mono-code"
-                        style={{
-                          border: 0,
-                          background: 'transparent',
-                          borderRadius: 8,
-                          padding: '4px 9px',
-                          fontSize: 11,
-                          fontWeight: 700,
-                          color: '#787F87',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 5,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        <RotateCcw size={12} />
-                        <span>Reset</span>
-                      </button>
-                    </div>
-
-                    <div className="ticket-form-body journey-fields">
-                      <div className="stops-pair-stack">
-                        {/* Starting Point / Current Stop */}
-                        <div className="autocomplete-field-wrap autocomplete-wrap">
-                          <div className="stop-well">
-                            <div className="stop-well-top">
-                              <label htmlFor="desktop-origin-input" className="stop-well-label" style={{ color: recoveryMode ? '#D97706' : '#0F766E' }}>
-                                ● {recoveryMode ? currentLanguage.currentStopLabel : currentLanguage.startingPoint}
-                              </label>
-                              {originStopId ? (
-                                <span className="selected-id-pill">Selected</span>
-                              ) : (
-                                <span className="font-mono-code" style={{ fontSize: 10, color: '#787F87' }}>GTFS STOP</span>
-                              )}
-                            </div>
-                            <div className="stop-input-row">
-                              <input
-                                id="desktop-origin-input"
-                                className="stop-input"
-                                value={origin}
-                                onFocus={() => setOriginFocused(true)}
-                                onBlur={() => window.setTimeout(() => setOriginFocused(false), 160)}
-                                onChange={(e) => {
-                                  setOrigin(e.target.value);
-                                  setOriginStopId(null);
-                                  setAmbiguousOrigin([]);
-                                }}
-                                placeholder="e.g. Majestic, Indiranagar, Banashankari"
-                              />
-                            </div>
-                          </div>
-
-                          {originFocused && !originStopId && originSuggestions.length > 0 && (
-                            <div className="suggestions-dropdown" role="listbox" aria-label="Starting stop suggestions">
-                              {originSuggestions.map((item) => (
-                                <button
-                                  key={item.stop_id}
-                                  type="button"
-                                  className="suggestion-item"
-                                  onMouseDown={(e) => {
-                                    e.preventDefault();
-                                    setOrigin(item.display_name);
-                                    setOriginStopId(item.stop_id);
-                                    setOriginSuggestions([]);
-                                    setOriginFocused(false);
-                                    setAmbiguousOrigin([]);
-                                  }}
-                                >
-                                  <strong>
-                                    {item.stop_name}
-                                    {item.kannada_name && <em> ({item.kannada_name})</em>}
-                                  </strong>
-                                  <small>{formatStopMeta(item) || item.stop_id}</small>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={handleSwapStops}
-                          className="swap-fab"
-                          aria-label="Swap starting point and destination"
-                          title="Swap origin and destination"
-                        >
-                          <ArrowUpDown size={15} />
-                        </button>
-
-                        {/* Destination */}
-                        <div className="autocomplete-field-wrap autocomplete-wrap">
-                          <div className="stop-well dest">
-                            <div className="stop-well-top">
-                              <label htmlFor="desktop-dest-input" className="stop-well-label" style={{ color: '#E05A2B' }}>
-                                ◎ {currentLanguage.destinationPoint}
-                              </label>
-                              {destinationStopId ? (
-                                <span className="selected-id-pill">Selected</span>
-                              ) : (
-                                <span className="font-mono-code" style={{ fontSize: 10, color: '#787F87' }}>GTFS STOP</span>
-                              )}
-                            </div>
-                            <div className="stop-input-row">
-                              <MapPin size={15} color="#E05A2B" style={{ flexShrink: 0 }} />
-                              <input
-                                id="desktop-dest-input"
-                                className="stop-input"
-                                value={destination}
-                                onFocus={() => setDestFocused(true)}
-                                onBlur={() => window.setTimeout(() => setDestFocused(false), 160)}
-                                onChange={(e) => {
-                                  setDestination(e.target.value);
-                                  setDestinationStopId(null);
-                                  setAmbiguousDest([]);
-                                }}
-                                placeholder="Where do you want to go?"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => startListening('destination')}
-                                title={
-                                  origin.trim()
-                                    ? `Speak destination only (keep ${origin})`
-                                    : 'Speak destination'
-                                }
-                                aria-label="Speak destination only"
-                                style={{
-                                  border: 0,
-                                  background: listening && voiceTarget === 'destination' ? '#E05A2B' : 'transparent',
-                                  color: listening && voiceTarget === 'destination' ? '#FFFFFF' : '#E05A2B',
-                                  borderRadius: 8,
-                                  width: 28,
-                                  height: 28,
-                                  display: 'grid',
-                                  placeItems: 'center',
-                                  cursor: 'pointer',
-                                  flexShrink: 0,
-                                }}
-                              >
-                                <Mic size={14} />
-                              </button>
-                            </div>
-                          </div>
-
-                          {destFocused && !destinationStopId && destSuggestions.length > 0 && (
-                            <div className="suggestions-dropdown" role="listbox" aria-label="Destination stop suggestions">
-                              {destSuggestions.map((item) => (
-                                <button
-                                  key={item.stop_id}
-                                  type="button"
-                                  className="suggestion-item"
-                                  onMouseDown={(e) => {
-                                    e.preventDefault();
-                                    setDestination(item.display_name);
-                                    setDestinationStopId(item.stop_id);
-                                    setDestSuggestions([]);
-                                    setDestFocused(false);
-                                    setAmbiguousDest([]);
-                                  }}
-                                >
-                                  <strong>
-                                    {item.stop_name}
-                                    {item.kannada_name && <em> ({item.kannada_name})</em>}
-                                  </strong>
-                                  <small>{formatStopMeta(item) || item.stop_id}</small>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Service Date (IST) & Common Depart At Or After Time */}
-                      <div className="date-schedule-grid">
-                        <div className="date-well">
-                          <label htmlFor="desktop-service-date">
-                            <Calendar size={12} color="#E05A2B" />
-                            <span>{currentLanguage.serviceDateLabel} (IST)</span>
-                          </label>
-                          <input
-                            id="desktop-service-date"
-                            type="date"
-                            value={serviceDate}
-                            onChange={(e) => handleServiceDateChange(e.target.value)}
-                            aria-label="Service date"
-                            className="date-input"
-                          />
-                        </div>
-
-                        <div className="date-well">
-                          <label htmlFor="desktop-departure-time" style={{ justifyContent: 'space-between', width: '100%' }}>
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                              <Clock size={12} color="#0F766E" />
-                              <span>{currentLanguage.departureTimeLabel}</span>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                departureTimeDirtyRef.current = false;
-                                setDepartureTime(getBengaluruCurrentHHMM());
-                              }}
-                              style={{ border: 0, background: 'transparent', padding: 0, fontSize: 10, fontWeight: 700, color: '#0F766E', cursor: 'pointer' }}
-                            >
-                              Now
-                            </button>
-                          </label>
-                          <input
-                            id="desktop-departure-time"
-                            type="time"
-                            value={departureTime}
-                            onChange={(e) => handleDepartureTimeChange(e.target.value)}
-                            aria-label="Depart at or after time"
-                            className="date-input"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Inline Ambiguous Stop Picker (409 AMBIGUOUS_STOP) */}
-                      {(ambiguousOrigin.length > 0 || ambiguousDest.length > 0) && (
-                        <div className="ambiguity-panel">
-                          {ambiguousOrigin.length > 0 && (
-                            <div className="ambiguity-group">
-                              <p className="font-mono-code" style={{ margin: 0, fontSize: 10.5, fontWeight: 700, color: '#92400E' }}>
-                                CHOOSE EXACT {recoveryMode ? 'CURRENT' : 'BOARDING'} STOP FOR “{origin}”
-                              </p>
-                              <div className="candidate-list">
-                                {ambiguousOrigin.map((cand) => (
-                                  <button
-                                    key={cand.stop_id}
-                                    type="button"
-                                    className="candidate-card"
-                                    onClick={() => pickAmbiguousOrigin(cand)}
-                                  >
-                                    <strong>{cand.stop_name}</strong>
-                                    <small>{formatStopMeta(cand) || `Stop ID: ${cand.stop_id}`}</small>
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          {ambiguousDest.length > 0 && (
-                            <div className="ambiguity-group">
-                              <p className="font-mono-code" style={{ margin: 0, fontSize: 10.5, fontWeight: 700, color: '#92400E' }}>
-                                CHOOSE EXACT DESTINATION STOP FOR “{destination}”
-                              </p>
-                              <div className="candidate-list">
-                                {ambiguousDest.map((cand) => (
-                                  <button
-                                    key={cand.stop_id}
-                                    type="button"
-                                    className="candidate-card"
-                                    onClick={() => pickAmbiguousDestination(cand)}
-                                  >
-                                    <strong>{cand.stop_name}</strong>
-                                    <small>{formatStopMeta(cand) || `Stop ID: ${cand.stop_id}`}</small>
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {error && (
-                        <div className="error-banner">
-                          <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
-                          <span>{error}</span>
-                        </div>
-                      )}
-
-                      <button
-                        type="button"
-                        className="cta-terracotta find-button"
-                        disabled={loading || (!origin.trim() && !originStopId) || (!destination.trim() && !destinationStopId)}
-                        onClick={() => void findRoute(origin, destination, recoveryMode, originStopId, destinationStopId)}
-                        style={{ width: '100%', padding: '13px 16px', fontSize: 14 }}
-                      >
-                        <span>
-                          {loading
-                            ? 'Finding routes…'
-                            : recoveryMode
-                              ? 'Find recovery route'
-                              : 'Find my bus route'}
-                        </span>
-                        <ArrowRight size={17} />
-                      </button>
-
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderRadius: 11, background: '#FAF8F4', padding: '9px 12px', fontSize: 12, color: '#4A5056' }}>
-                        <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                          <HelpCircle size={15} color="#0F766E" style={{ flexShrink: 0 }} />
-                          <span>Speak slowly or choose exact stops from suggestions.</span>
-                        </span>
-                      </div>
-                    </div>
-                  </section>
-                </div>
-
-                {/* RIGHT 7 COLUMNS: TALK TO NAMMASAFAR VOICE DECK + JOURNEY CARD & RECOVERY */}
-                <div className="studio-right-col">
-                  {/* ACOUSTIC COMMAND DECK (LIVE SpeechRecognition + Kannada Neural TTS) */}
-                  <AcousticCommandDeck
-                    language={language}
-                    onChangeLanguage={handleLanguageSwitch}
-                    voiceState={voiceState}
-                    listening={listening}
-                    speaking={speaking}
-                    voiceEnabled={voiceEnabled}
-                    onToggleVoiceEnabled={() => {
-                      const nextEnabled = !voiceEnabled;
-                      if (!nextEnabled) stopAudioPlayback();
-                      setVoiceEnabled(nextEnabled);
-                    }}
-                    speechRate={speechRate}
-                    onToggleSpeechRate={() => setSpeechRate((r) => (r < 0.9 ? 0.94 : 0.85))}
-                    statusText={status}
-                    origin={origin}
-                    destination={destination}
-                    hasRouteLoaded={routes.length > 0}
-                    recoveryMode={recoveryMode}
-                    spokenScript={currentSpokenSummary}
-                    speechProgressIndex={speechProgressIndex}
-                    transcript={transcript}
-                    confirmText={confirmText}
-                    pendingConfirm={pendingConfirm}
-                    onConfirmPending={() => {
-                      if (pendingConfirm === 'recovery') {
-                        void findRoute(origin, destination, true, originStopId, destinationStopId);
-                      } else {
-                        void findRoute();
-                      }
-                    }}
-                    hindiChoicePrompt={
-                      hindiChoice ? { heardLabel: hindiChoice.heardLabel, rrLabel: hindiChoice.rrLabel } : null
+              {/* RIGHT 7 COLUMNS: TALK TO NAMMASAFAR VOICE DECK + JOURNEY CARD & RECOVERY */}
+              <div className="studio-right-col">
+                {/* ACOUSTIC COMMAND DECK (LIVE SpeechRecognition + Kannada Neural TTS) */}
+                <AcousticCommandDeck
+                  language={language}
+                  onChangeLanguage={handleLanguageSwitch}
+                  voiceState={voiceState}
+                  listening={listening}
+                  speaking={speaking}
+                  voiceEnabled={voiceEnabled}
+                  onToggleVoiceEnabled={() => {
+                    const nextEnabled = !voiceEnabled;
+                    if (!nextEnabled) stopAudioPlayback();
+                    setVoiceEnabled(nextEnabled);
+                  }}
+                  speechRate={speechRate}
+                  onToggleSpeechRate={() => setSpeechRate((r) => (r < 0.9 ? 0.94 : 0.85))}
+                  statusText={status}
+                  origin={origin}
+                  destination={destination}
+                  hasRouteLoaded={routes.length > 0}
+                  recoveryMode={recoveryMode}
+                  spokenScript={currentSpokenSummary}
+                  speechProgressIndex={speechProgressIndex}
+                  transcript={transcript}
+                  confirmText={confirmText}
+                  pendingConfirm={pendingConfirm}
+                  onConfirmPending={() => {
+                    if (pendingConfirm === 'recovery') {
+                      void findRoute(origin, destination, true, originStopId, destinationStopId);
+                    } else {
+                      void findRoute();
                     }
-                    onChooseHeardStop={handleChooseHeardHindiStop}
-                    onSwitchToRrNagar={handleSwitchHindiChoiceToRr}
-                    error={error}
-                    voiceBackendNote={voiceBackendNote}
-                    onRetrySpeech={handleRetrySpeech}
-                    onMicClick={handleMicClick}
-                    onRepeatDestinationMic={origin.trim() ? () => startListening('destination') : undefined}
-                    onSpeakGuide={() => speak(currentSpokenSummary, language, true)}
-                    onStopSpeaking={stopAudioPlayback}
-                    onRunShortcut={handleRunShortcut}
-                  />
+                  }}
+                  hindiChoicePrompt={
+                    hindiChoice ? { heardLabel: hindiChoice.heardLabel, rrLabel: hindiChoice.rrLabel } : null
+                  }
+                  onChooseHeardStop={handleChooseHeardHindiStop}
+                  onSwitchToRrNagar={handleSwitchHindiChoiceToRr}
+                  error={error}
+                  voiceBackendNote={voiceBackendNote}
+                  onRetrySpeech={handleRetrySpeech}
+                  onMicClick={handleMicClick}
+                  onRepeatDestinationMic={origin.trim() ? () => startListening('destination') : undefined}
+                  onSpeakGuide={() => speak(currentSpokenSummary, language, true)}
+                  onStopSpeaking={stopAudioPlayback}
+                  onRunShortcut={handleRunShortcut}
+                />
 
                   <JourneySchematicCard
                     language={language}
@@ -1850,34 +1850,27 @@ export default function App() {
                     scheduleNote={scheduleNote}
                     nearbyAlternatives={nearbyAlternatives}
                     onSelectNearbyAlternative={handleSelectNearbyAlternative}
-                    onRunPresetPlan={(oName, oId, dName, dId) => {
-                      setOrigin(oName);
-                      setOriginStopId(oId);
-                      setDestination(dName);
-                      setDestinationStopId(dId);
-                      void findRoute(oName, dName, false, oId, dId);
-                    }}
                   />
                 </div>
               </div>
 
-              {/* 3-STEP EXPLANATION STRIP */}
-              <section className="steps-strip" aria-label="How NammaSafar works">
-                {[
-                  { num: '01', title: currentLanguage.step1Title, desc: currentLanguage.step1Desc, color: '#E05A2B' },
-                  { num: '02', title: currentLanguage.step2Title, desc: currentLanguage.step2Desc, color: '#0F766E' },
-                  { num: '03', title: currentLanguage.step3Title, desc: currentLanguage.step3Desc, color: '#D97706' },
-                ].map((step) => (
-                  <div key={step.num} className="tactile-card step-card">
-                    <span className="step-num-badge" style={{ backgroundColor: step.color }}>{step.num}</span>
-                    <div>
-                      <h3 className="font-display" style={{ margin: 0, fontSize: 14.5, fontWeight: 700 }}>{step.title}</h3>
-                      <p style={{ margin: '5px 0 0', fontSize: 12.5, lineHeight: 1.5, color: '#4A5056' }}>{step.desc}</p>
-                    </div>
+            {/* 3-STEP EXPLANATION STRIP */}
+            <section className="steps-strip" aria-label="How NammaSafar works">
+              {[
+                { num: '01', title: currentLanguage.step1Title, desc: currentLanguage.step1Desc, color: '#E05A2B' },
+                { num: '02', title: currentLanguage.step2Title, desc: currentLanguage.step2Desc, color: '#0F766E' },
+                { num: '03', title: currentLanguage.step3Title, desc: currentLanguage.step3Desc, color: '#D97706' },
+              ].map((step) => (
+                <div key={step.num} className="tactile-card step-card">
+                  <span className="step-num-badge" style={{ backgroundColor: step.color }}>{step.num}</span>
+                  <div>
+                    <h3 className="font-display" style={{ margin: 0, fontSize: 14.5, fontWeight: 700 }}>{step.title}</h3>
+                    <p style={{ margin: '5px 0 0', fontSize: 12.5, lineHeight: 1.5, color: '#4A5056' }}>{step.desc}</p>
                   </div>
-                ))}
-              </section>
-            </div>
+                </div>
+              ))}
+            </section>
+          </div>
         </main>
 
         <footer className="civic-footer">

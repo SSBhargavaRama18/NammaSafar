@@ -1565,6 +1565,231 @@ F25,R_375D,Z_BSK_F,Z_KGR_F,
         self.assertIn("Bus MF-18T fare unknown", f3["breakdown_display"])
         self.assertIn("Total unavailable", f3["breakdown_display"])
 
+    def test_kannada_asr_noise_dative_sandhi_and_kr_market_resolution(self) -> None:
+        files = {
+            "agency.txt": """
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+BMTC,BMTC,https://mybmtc.karnataka.gov.in/english,Asia/Kolkata,en
+""",
+            "stops.txt": """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,zone_id
+KRM1,1001,Koramangala,12.935,77.624,Z1
+KR_MKT,1002,KR Market,12.963,77.577,Z2
+SLK1,1003,Central Silk Board,12.917,77.623,Z3
+MAJ1,1004,Kempegowda Bus Station(Majestic/KBS),12.977,77.572,Z4
+""",
+            "translations.txt": """
+table_name,field_name,record_id,language,translation
+stops,stop_name,KRM1,kn,ಕೋರಮಂಗಲ
+stops,stop_name,KR_MKT,kn,ಕೆಆರ್ ಮಾರುಕಟ್ಟೆ
+stops,stop_name,SLK1,kn,ಸೆಂಟ್ರಲ್ ಸಿಲ್ಕ್ ಬೋರ್ಡ್
+stops,stop_name,MAJ1,kn,ಕೆಂಪೇಗೌಡ ಬಸ್ ನಿಲ್ದಾಣ (ಮೆಜೆಸ್ಟಿಕ್/ಕೆಬಿಎಸ್)
+""",
+            "routes.txt": """
+route_id,agency_id,route_short_name,route_long_name,route_desc,route_type
+R171,BMTC,171,Koramangala to KR Market,Ordinary,3
+R356,BMTC,356-C,Koramangala to Silk Board,Ordinary,3
+R210,BMTC,210,Majestic to KR Market,Ordinary,3
+""",
+            "calendar.txt": """
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+WK,1,1,1,1,1,1,1,20261101,20261130
+""",
+            "trips.txt": """
+route_id,service_id,trip_id,trip_headsign,direction_id
+R171,WK,T171,KR Market,0
+R356,WK,T356,Central Silk Board,0
+R210,WK,T210,KR Market,0
+""",
+            "stop_times.txt": """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+T171,09:00:00,09:00:00,KRM1,1,0,0
+T171,09:35:00,09:35:00,KR_MKT,2,0,0
+T356,10:00:00,10:00:00,KRM1,1,0,0
+T356,10:20:00,10:20:00,SLK1,2,0,0
+T210,11:00:00,11:00:00,MAJ1,1,0,0
+T210,11:15:00,11:15:00,KR_MKT,2,0,0
+""",
+        }
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        # Spoken Kannada with trailing ASR noise ("ರೇಟ್ 226"), Kannada "ಮಾರುಕಟ್ಟೆ", and "-ಇಗೆ" sandhi all resolve cleanly.
+        for q, expected_id in (
+            ("ಕೆಆರ್ ಮಾರ್ಕೆಟ್ ರೇಟ್ 226", "KR_MKT"),
+            ("ಕೆಆರ್ ಮಾರುಕಟ್ಟೆ", "KR_MKT"),
+            ("ಕೆಆರ್ ಮಾರ್ಕೆಟ್ಟಿಗೆ", "KR_MKT"),
+            ("ಸಿಲ್ಕ್ ಬೋರ್ಡಿಗೆ", "SLK1"),
+            ("ಮೆಜೆಸ್ಟಿಕ್ ರೇಟ್ 226", "MAJ1"),
+        ):
+            st, res = call_api(app, "GET", "/api/stops/search", query={"q": q, "limit": 5})
+            self.assertEqual(st, 200, q)
+            self.assertTrue(res["stops"], f"Expected match for {q}, got []")
+            self.assertEqual(res["stops"][0]["stop_id"], expected_id, q)
+
+        # Nonexistent locality + number must still NOT match generic Nagar/Market tokens blindly.
+        for bad_q in ("झुमरीतिलैया नगर", "ಅಜ್ಞಾತನಗರ 226", "XYZ Nagar"):
+            st_b, res_b = call_api(app, "GET", "/api/stops/search", query={"q": bad_q, "limit": 5})
+            self.assertEqual(st_b, 200, bad_q)
+            self.assertEqual(res_b["stops"], [], f"Unexpected false match for {bad_q}: {res_b['stops']}")
+
+        # End-to-end plan with exact user screenshot phrase endpoints works without 404.
+        st_plan, plan_res = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={"origin": "ಕೋರಮಂಗಲ", "destination": "ಕೆಆರ್ ಮಾರ್ಕೆಟ್ ರೇಟ್ 226", "service_date": "2026-11-28"},
+        )
+        self.assertEqual(st_plan, 200)
+        self.assertEqual(plan_res["routes"][0]["segments"][0]["route_short_name"], "171")
+
+    def test_kannada_normalization_indiranagar_aliases_staged_resolution_and_fuzzy_confirmation(self) -> None:
+        from app.kannada_stop_resolution import normalize_kannada_text
+
+        # Safe Kannada normalization & postposition stripping preserves valid stems (e.g. "-ಹಳ್ಳಿ").
+        self.assertEqual(normalize_kannada_text("ಇಂದ್ರನಗರದಿಂದ")["normalized"], "ಇಂದ್ರನಗರ")
+        self.assertEqual(normalize_kannada_text("ಇಂದ್ರನಗರಕ್ಕೆ")["normalized"], "ಇಂದ್ರನಗರ")
+        self.assertEqual(normalize_kannada_text("ಮಾರತ್ತಹಳ್ಳಿಯಿಂದ")["normalized"], "ಮಾರತ್ತಹಳ್ಳಿ")
+        self.assertEqual(normalize_kannada_text("ಮೆಜೆಸ್ಟಿಕ್\u200cಗೆ")["normalized"], "ಮೆಜೆಸ್ಟಿಕ್")
+
+        files = {
+            "agency.txt": """
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+BMTC,BMTC,https://mybmtc.karnataka.gov.in/english,Asia/Kolkata,en
+""",
+            "stops.txt": """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,zone_id
+AfaWVDCH,28488,Indiranagara,12.9783,77.6408,Z1
+fgam2b6P,36041,Indiranagara,12.9781,77.6410,Z1
+fIzhjzk4,41001,Indrasanahalli,13.2100,77.7100,Z2
+DWBDeZuZ,41002,Ravindra Nagara,13.0600,77.5200,Z2
+RhK1C8ev,30519,Shanthinagara Bus Stand,12.9552,77.5936,Z1
+ifqaklP7,30999,Prashanth Nagara,12.9890,77.5410,Z2
+NM2mMltk,30111,Yeshwanthapura Bus Station,13.0285,77.5409,Z1
+Bv2Ha4s7,30222,White field Bus Stand,12.9698,77.7499,Z2
+l2cAkjQ2,30333,Koramangala Bus Stand,12.9352,77.6245,Z1
+KOTH_1,30444,Kothanur Cross,13.0610,77.6410,Z2
+""",
+            "translations.txt": """
+table_name,field_name,record_id,language,translation
+stops,stop_name,AfaWVDCH,kn,ಇಂದಿರಾನಗರ
+stops,stop_name,fgam2b6P,kn,ಇಂದಿರಾನಗರ
+stops,stop_name,fIzhjzk4,kn,ಇಂದ್ರಸನಹಳ್ಳಿ
+stops,stop_name,DWBDeZuZ,kn,ರವೀಂದ್ರ ನಗರ
+stops,stop_name,RhK1C8ev,kn,ಶಾಂತಿನಗರ ಬಸ್ ನಿಲ್ದಾಣ
+stops,stop_name,ifqaklP7,kn,ಪ್ರಶಾಂತ್ ನಗರ
+stops,stop_name,NM2mMltk,kn,ಯಶವಂತಪುರ ಬಸ್ ನಿಲ್ದಾಣ
+stops,stop_name,Bv2Ha4s7,kn,ವೈಟ್ ಫೀಲ್ಡ್ ಬಸ್ ನಿಲ್ದಾಣ
+stops,stop_name,l2cAkjQ2,kn,ಕೋರಮಂಗಲ ಬಸ್ ನಿಲ್ದಾಣ
+stops,stop_name,KOTH_1,kn,ಕೊತ್ತನೂರು ಕ್ರಾಸ್
+""",
+            "routes.txt": """
+route_id,agency_id,route_short_name,route_long_name,route_desc,route_type
+R_IND,BMTC,201-R,Koramangala to Indiranagara,Ordinary,3
+R_SH,BMTC,171-K,Koramangala to Shanthinagara,Ordinary,3
+R_FDR,BMTC,500-D,Yeshwanthapura to Whitefield,Ordinary,3
+""",
+            "calendar.txt": """
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+WK,1,1,1,1,1,1,1,20261101,20261130
+""",
+            "trips.txt": """
+route_id,service_id,trip_id,trip_headsign,direction_id
+R_IND,WK,T_IND1,Indiranagara,0
+R_IND,WK,T_IND2,Indiranagara,0
+R_SH,WK,T_SH1,Shanthinagara Bus Stand,0
+R_FDR,WK,T_FDR1,White field Bus Stand,0
+""",
+            "stop_times.txt": """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+T_IND1,09:00:00,09:00:00,l2cAkjQ2,1,0,0
+T_IND1,09:15:00,09:15:00,RhK1C8ev,2,0,0
+T_IND1,09:35:00,09:35:00,AfaWVDCH,3,0,0
+T_IND2,10:00:00,10:00:00,l2cAkjQ2,1,0,0
+T_IND2,10:35:00,10:35:00,fgam2b6P,2,0,0
+T_SH1,09:10:00,09:10:00,l2cAkjQ2,1,0,0
+T_SH1,09:30:00,09:30:00,RhK1C8ev,2,0,0
+T_FDR1,11:00:00,11:00:00,NM2mMltk,1,0,0
+T_FDR1,11:10:00,11:10:00,ifqaklP7,2,0,0
+T_FDR1,11:20:00,11:20:00,DWBDeZuZ,3,0,0
+T_FDR1,11:30:00,11:30:00,fIzhjzk4,4,0,0
+T_FDR1,11:40:00,11:40:00,KOTH_1,5,0,0
+T_FDR1,11:55:00,11:55:00,Bv2Ha4s7,6,0,0
+""",
+        }
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        # Indiranagara spoken variants & case suffixes resolve via alias/translation stages strictly to AfaWVDCH/fgam2b6P,
+        # never mis-resolving to Indrasanahalli or Ravindra Nagara.
+        for q, expected_stage in (
+            ("ಇಂದಿರಾನಗರ", "exact_canonical"),
+            ("ಇಂದಿರಾನಗರಕ್ಕೆ", "gtfs_translation"),
+            ("ಇಂದ್ರನಗರ", "kannada_alias"),
+            ("ಇಂದ್ರಾ ನಗರ", "kannada_alias"),
+            ("ಇಂದ್ರನಗರದಿಂದ", "kannada_alias"),
+            ("Indiranagar", "normalized_name"),
+        ):
+            st, payload = call_api(app, "GET", "/api/stops/resolve", query={"q": q})
+            self.assertEqual(st, 200, q)
+            self.assertEqual(payload["match_stage"], expected_stage, (q, payload))
+            cand_ids = {c["stop_id"] for c in payload["candidates"]}
+            self.assertEqual(cand_ids, {"AfaWVDCH", "fgam2b6P"}, (q, payload))
+            self.assertNotIn("fIzhjzk4", cand_ids)
+            self.assertNotIn("DWBDeZuZ", cand_ids)
+
+        # Colloquial Shanthinagara / Yeshwanthapura / Whitefield resolve cleanly without false neighbor hits.
+        for q, expected_id in (
+            ("ಶಾಂತಿ ನಗರ", "RhK1C8ev"),
+            ("ಯಶವಂತ್ ಪುರ", "NM2mMltk"),
+            ("ವೈಟ್ ಫೀಲ್ಡ್", "Bv2Ha4s7"),
+        ):
+            st, payload = call_api(app, "GET", "/api/stops/resolve", query={"q": q})
+            self.assertEqual(st, 200, q)
+            self.assertEqual(payload["match_stage"], "kannada_alias", (q, payload))
+            self.assertIsNotNone(payload["resolved"], (q, payload))
+            self.assertEqual(payload["resolved"]["stop_id"], expected_id, (q, payload))
+
+        # Fuzzy single-stop match must NEVER silently auto-select (stays ambiguous for confirmation).
+        st_fuz, fuz_res = call_api(app, "GET", "/api/stops/resolve", query={"q": "Kothanurxx"})
+        self.assertEqual(st_fuz, 200)
+        self.assertEqual(fuz_res["match_stage"], "fuzzy_candidate")
+        self.assertTrue(fuz_res["ambiguous"])
+        self.assertIsNone(fuz_res["resolved"])
+        self.assertEqual([c["stop_id"] for c in fuz_res["candidates"]], ["KOTH_1"])
+
+        st_fuz_plan, fuz_plan = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={"origin_stop_id": "l2cAkjQ2", "destination": "Kothanurxx", "service_date": "2026-11-28"},
+        )
+        self.assertEqual(st_fuz_plan, 409)
+        self.assertEqual(fuz_plan["detail"]["code"], "AMBIGUOUS_STOP")
+
+        # Unknown query stays not_found on /api/stops/resolve and 404 on /api/plan.
+        st_unk, unk_res = call_api(app, "GET", "/api/stops/resolve", query={"q": "ಅಜ್ಞಾತಸ್ಥಳ"})
+        self.assertEqual(st_unk, 200)
+        self.assertEqual(unk_res["match_stage"], "not_found")
+        self.assertEqual(unk_res["candidates"], [])
+
+        # Confirming stop IDs from Indiranagara ambiguity plans direct BMTC route cleanly.
+        st_route, route_res = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={
+                "origin_stop_id": "l2cAkjQ2",
+                "destination_stop_id": "AfaWVDCH",
+                "service_date": "2026-11-28",
+                "departure_time": "08:30",
+            },
+        )
+        self.assertEqual(st_route, 200)
+        self.assertEqual(route_res["routes"][0]["segments"][0]["route_short_name"], "201-R")
+
 
 if __name__ == "__main__":
     unittest.main()

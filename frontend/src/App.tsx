@@ -26,6 +26,7 @@ import {
   buildRouteChoiceSpeech,
   buildRouteSummarySpeech,
   cleanKannadaStopForSpeech,
+  EndpointVoiceOutcome,
   extractPlacesFromTranscript,
   extractRecoveryStopPhrase,
   extractSingleDestinationPhrase,
@@ -35,10 +36,12 @@ import {
   getSpeechConstructor,
   parseRouteApiPayload,
   PlannerApiError,
+  resolveVoiceEndpointWithAlternatives,
 } from './services/speechEngine';
 import {
   fetchHealth,
   fetchPlanOrRecover,
+  resolveStopApi,
   searchStopsApi,
   synthesizeKannadaTtsBlob,
 } from './services/transitApi';
@@ -604,12 +607,85 @@ export default function App() {
     }
   }
 
+  async function resolvePeerBeforeAutoPlanKannada(
+    missingSide: 'origin' | 'destination',
+    peerText: string,
+    confirmedPeer: StopCandidate,
+    isRecovery: boolean,
+  ) {
+    try {
+      const outcome = await resolveVoiceEndpointWithAlternatives(
+        peerText,
+        missingSide === 'origin' ? 'Origin' : 'Destination',
+        undefined,
+        () => null,
+        (q, role) => resolveStopApi(q, role),
+      );
+      if (outcome.status === 'resolved') {
+        if (missingSide === 'origin') {
+          setOrigin(outcome.stop.display_name);
+          setOriginStopId(outcome.stop.stop_id);
+          await findRoute(
+            outcome.stop.display_name,
+            confirmedPeer.display_name,
+            isRecovery,
+            outcome.stop.stop_id,
+            confirmedPeer.stop_id,
+          );
+        } else {
+          setDestination(outcome.stop.display_name);
+          setDestinationStopId(outcome.stop.stop_id);
+          await findRoute(
+            confirmedPeer.display_name,
+            outcome.stop.display_name,
+            isRecovery,
+            confirmedPeer.stop_id,
+            outcome.stop.stop_id,
+          );
+        }
+        return;
+      }
+      if (outcome.status === 'ambiguous') {
+        if (missingSide === 'origin') {
+          setOriginStopId(null);
+          setAmbiguousOrigin(outcome.candidates);
+        } else {
+          setDestinationStopId(null);
+          setAmbiguousDest(outcome.candidates);
+        }
+        const msg =
+          outcome.matchStage === 'fuzzy_candidate'
+            ? 'ನೀವು ಹೇಳಿದ ನಿಲ್ದಾಣಕ್ಕೆ ಹತ್ತಿರದ ಆಯ್ಕೆಗಳು ಸಿಕ್ಕಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಖಚಿತಪಡಿಸಿ.'
+            : 'ಈ ಹೆಸರಿನ ಹಲವು ಬಸ್ ನಿಲ್ದಾಣಗಳಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಸರಿಯಾದ ನಿಲ್ದಾಣವನ್ನು ಆಯ್ಕೆ ಮಾಡಿ.';
+        setStatus('Select exact stop');
+        setConfirmText(msg);
+        speak(msg, language, voiceEnabled);
+        return;
+      }
+      const errMsg = `‘${outcome.queryUsed || peerText}’ ನಿಲ್ದಾಣವು GTFS ಪಟ್ಟಿಯಲ್ಲಿ ಸಿಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಸಲಹೆಗಳಿಂದ ಆರಿಸಿ ಅಥವಾ ಸ್ಪಷ್ಟವಾಗಿ ಹೇಳಿ.`;
+      setError(errMsg);
+      setStatus('Stop not matched');
+      speak(errMsg, language, voiceEnabled);
+    } catch {
+      const errMsg = `‘${peerText}’ ನಿಲ್ದಾಣವನ್ನು ಪರಿಶೀಲಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ.`;
+      setError(errMsg);
+    }
+  }
+
   function pickAmbiguousOrigin(candidate: StopCandidate) {
     setOrigin(candidate.display_name);
     setOriginStopId(candidate.stop_id);
     setAmbiguousOrigin([]);
-    if (ambiguousDest.length === 0 && (destinationStopId || destination.trim())) {
-      void findRoute(candidate.display_name, destination, recoveryMode, candidate.stop_id, destinationStopId);
+    if (ambiguousDest.length === 0) {
+      if (destinationStopId) {
+        void findRoute(candidate.display_name, destination, recoveryMode, candidate.stop_id, destinationStopId);
+      } else if (destination.trim()) {
+        if (language === 'kn-IN') {
+          void resolvePeerBeforeAutoPlanKannada('destination', destination, candidate, recoveryMode);
+        } else {
+          void findRoute(candidate.display_name, destination, recoveryMode, candidate.stop_id, null);
+        }
+      }
     }
   }
 
@@ -617,8 +693,16 @@ export default function App() {
     setDestination(candidate.display_name);
     setDestinationStopId(candidate.stop_id);
     setAmbiguousDest([]);
-    if (ambiguousOrigin.length === 0 && (originStopId || origin.trim())) {
-      void findRoute(origin, candidate.display_name, recoveryMode, originStopId, candidate.stop_id);
+    if (ambiguousOrigin.length === 0) {
+      if (originStopId) {
+        void findRoute(origin, candidate.display_name, recoveryMode, originStopId, candidate.stop_id);
+      } else if (origin.trim()) {
+        if (language === 'kn-IN') {
+          void resolvePeerBeforeAutoPlanKannada('origin', origin, candidate, recoveryMode);
+        } else {
+          void findRoute(origin, candidate.display_name, recoveryMode, null, candidate.stop_id);
+        }
+      }
     }
   }
 
@@ -681,6 +765,72 @@ export default function App() {
     if (targetMode === 'destination') {
       const parsedPair = extractPlacesFromTranscript(cleaned);
       const nextDestPhrase = parsedPair?.destination || extractSingleDestinationPhrase(cleaned) || cleaned;
+      if (language === 'kn-IN') {
+        setDestination(nextDestPhrase);
+        setDestinationStopId(null);
+        setAmbiguousDest([]);
+        setConfirmText('');
+        try {
+          const destOutcome = await resolveVoiceEndpointWithAlternatives(
+            nextDestPhrase,
+            'Destination',
+            alternatives,
+            (alt) => {
+              const altPair = extractPlacesFromTranscript(alt);
+              return altPair?.destination || extractSingleDestinationPhrase(alt) || alt;
+            },
+            (q, role) => resolveStopApi(q, role),
+          );
+          if (destOutcome.status === 'unresolved') {
+            setDestination(destOutcome.queryUsed);
+            const msg = `‘${destOutcome.queryUsed}’ ನಿಲ್ದಾಣವು GTFS ಪಟ್ಟಿಯಲ್ಲಿ ಸಿಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಸಲಹೆಗಳಿಂದ ಆರಿಸಿ ಅಥವಾ ಸ್ಪಷ್ಟವಾಗಿ ಹೇಳಿ.`;
+            setRoutes([]);
+            setLastPlanResult(null);
+            setError(msg);
+            setStatus('Stop not matched');
+            speak(msg, language, voiceEnabled);
+            return;
+          }
+          if (destOutcome.status === 'ambiguous') {
+            setDestination(destOutcome.queryUsed);
+            setAmbiguousDest(destOutcome.candidates);
+            setRoutes([]);
+            setLastPlanResult(null);
+            const msg =
+              destOutcome.matchStage === 'fuzzy_candidate'
+                ? 'ನೀವು ಹೇಳಿದ ನಿಲ್ದಾಣಕ್ಕೆ ಹತ್ತಿರದ ಆಯ್ಕೆಗಳು ಸಿಕ್ಕಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಖಚಿತಪಡಿಸಿ.'
+                : 'ಈ ಹೆಸರಿನ ಹಲವು ಬಸ್ ನಿಲ್ದಾಣಗಳಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಸರಿಯಾದ ನಿಲ್ದಾಣವನ್ನು ಆಯ್ಕೆ ಮಾಡಿ.';
+            setStatus('Select exact stop');
+            setConfirmText(msg);
+            speak(msg, language, voiceEnabled);
+            return;
+          }
+          setDestination(destOutcome.stop.display_name);
+          setDestinationStopId(destOutcome.stop.stop_id);
+          setAmbiguousDest([]);
+          if (activeOriginId) {
+            await findRoute(
+              activeOrigin,
+              destOutcome.stop.display_name,
+              activeRecovery,
+              activeOriginId,
+              destOutcome.stop.stop_id,
+            );
+          } else if (activeOrigin.trim()) {
+            await resolvePeerBeforeAutoPlanKannada('origin', activeOrigin, destOutcome.stop, activeRecovery);
+          } else {
+            const destKn = cleanKannadaStopForSpeech(destOutcome.stop.kannada_name, destOutcome.stop.display_name);
+            const msg = `ತಲುಪುವ ನಿಲ್ದಾಣ ${destKn} ಆಯ್ಕೆಯಾಗಿದೆ. ಈಗ ಪ್ರಾರಂಭದ ನಿಲ್ದಾಣವನ್ನು ಹೇಳಿ.`;
+            setConfirmText(msg);
+            speak(msg, language, voiceEnabled);
+          }
+        } catch {
+          const msg = `‘${nextDestPhrase}’ ನಿಲ್ದಾಣವನ್ನು ಪರಿಶೀಲಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಆರಿಸಿ.`;
+          setError(msg);
+        }
+        return;
+      }
+
       setDestination(nextDestPhrase);
       setDestinationStopId(null);
       setAmbiguousDest([]);
@@ -725,6 +875,72 @@ export default function App() {
     if (targetMode === 'origin') {
       const parsedPair = extractPlacesFromTranscript(cleaned);
       const nextOrigPhrase = parsedPair?.origin || extractRecoveryStopPhrase(cleaned) || cleaned;
+      if (language === 'kn-IN') {
+        setOrigin(nextOrigPhrase);
+        setOriginStopId(null);
+        setAmbiguousOrigin([]);
+        setConfirmText('');
+        try {
+          const origOutcome = await resolveVoiceEndpointWithAlternatives(
+            nextOrigPhrase,
+            'Origin',
+            alternatives,
+            (alt) => {
+              const altPair = extractPlacesFromTranscript(alt);
+              return altPair?.origin || extractRecoveryStopPhrase(alt) || alt;
+            },
+            (q, role) => resolveStopApi(q, role),
+          );
+          if (origOutcome.status === 'unresolved') {
+            setOrigin(origOutcome.queryUsed);
+            const msg = `‘${origOutcome.queryUsed}’ ನಿಲ್ದಾಣವು GTFS ಪಟ್ಟಿಯಲ್ಲಿ ಸಿಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಸಲಹೆಗಳಿಂದ ಆರಿಸಿ ಅಥವಾ ಸ್ಪಷ್ಟವಾಗಿ ಹೇಳಿ.`;
+            setRoutes([]);
+            setLastPlanResult(null);
+            setError(msg);
+            setStatus('Stop not matched');
+            speak(msg, language, voiceEnabled);
+            return;
+          }
+          if (origOutcome.status === 'ambiguous') {
+            setOrigin(origOutcome.queryUsed);
+            setAmbiguousOrigin(origOutcome.candidates);
+            setRoutes([]);
+            setLastPlanResult(null);
+            const msg =
+              origOutcome.matchStage === 'fuzzy_candidate'
+                ? 'ನೀವು ಹೇಳಿದ ನಿಲ್ದಾಣಕ್ಕೆ ಹತ್ತಿರದ ಆಯ್ಕೆಗಳು ಸಿಕ್ಕಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಖಚಿತಪಡಿಸಿ.'
+                : 'ಈ ಹೆಸರಿನ ಹಲವು ಬಸ್ ನಿಲ್ದಾಣಗಳಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಸರಿಯಾದ ನಿಲ್ದಾಣವನ್ನು ಆಯ್ಕೆ ಮಾಡಿ.';
+            setStatus('Select exact stop');
+            setConfirmText(msg);
+            speak(msg, language, voiceEnabled);
+            return;
+          }
+          setOrigin(origOutcome.stop.display_name);
+          setOriginStopId(origOutcome.stop.stop_id);
+          setAmbiguousOrigin([]);
+          if (activeDestId) {
+            await findRoute(
+              origOutcome.stop.display_name,
+              activeDest,
+              activeRecovery,
+              origOutcome.stop.stop_id,
+              activeDestId,
+            );
+          } else if (activeDest.trim()) {
+            await resolvePeerBeforeAutoPlanKannada('destination', activeDest, origOutcome.stop, activeRecovery);
+          } else {
+            const origKn = cleanKannadaStopForSpeech(origOutcome.stop.kannada_name, origOutcome.stop.display_name);
+            const msg = `ಪ್ರಾರಂಭದ ನಿಲ್ದಾಣ ${origKn} ಆಯ್ಕೆಯಾಗಿದೆ. ಈಗ ತಲುಪಬೇಕಾದ ಸ್ಥಳವನ್ನು ಹೇಳಿ.`;
+            setConfirmText(msg);
+            speak(msg, language, voiceEnabled);
+          }
+        } catch {
+          const msg = `‘${nextOrigPhrase}’ ನಿಲ್ದಾಣವನ್ನು ಪರಿಶೀಲಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಆರಿಸಿ.`;
+          setError(msg);
+        }
+        return;
+      }
+
       setOrigin(nextOrigPhrase);
       setOriginStopId(null);
       setAmbiguousOrigin([]);
@@ -736,7 +952,16 @@ export default function App() {
       return;
     }
 
-    const found = extractPlacesFromTranscript(cleaned);
+    let found = extractPlacesFromTranscript(cleaned);
+    if (!found && language !== 'en-IN' && alternatives && alternatives.length > 1) {
+      for (let i = 1; i < alternatives.length; i += 1) {
+        const altParsed = extractPlacesFromTranscript((alternatives[i]?.transcript || '').trim());
+        if (altParsed) {
+          found = altParsed;
+          break;
+        }
+      }
+    }
     const recPhrase = activeRecovery ? (extractRecoveryStopPhrase(cleaned) || cleaned) : '';
     const singlePhrase = !found && !activeRecovery ? extractSingleDestinationPhrase(cleaned) : '';
 
@@ -787,6 +1012,105 @@ export default function App() {
     }
 
     if (found) {
+      if (language === 'kn-IN') {
+        setOriginStopId(null);
+        setDestinationStopId(null);
+        setAmbiguousOrigin([]);
+        setAmbiguousDest([]);
+        setConfirmText('');
+        try {
+          const [origOutcome, destOutcome]: [EndpointVoiceOutcome, EndpointVoiceOutcome] = await Promise.all([
+            resolveVoiceEndpointWithAlternatives(
+              found.origin,
+              'Origin',
+              alternatives,
+              (alt) => extractPlacesFromTranscript(alt)?.origin || null,
+              (q, role) => resolveStopApi(q, role),
+            ),
+            resolveVoiceEndpointWithAlternatives(
+              found.destination,
+              'Destination',
+              alternatives,
+              (alt) => extractPlacesFromTranscript(alt)?.destination || null,
+              (q, role) => resolveStopApi(q, role),
+            ),
+          ]);
+
+          if (origOutcome.status === 'resolved') {
+            setOrigin(origOutcome.stop.display_name);
+            setOriginStopId(origOutcome.stop.stop_id);
+          } else {
+            setOrigin(origOutcome.queryUsed || found.origin);
+            setOriginStopId(null);
+            if (origOutcome.status === 'ambiguous') {
+              setAmbiguousOrigin(origOutcome.candidates);
+            }
+          }
+
+          if (destOutcome.status === 'resolved') {
+            setDestination(destOutcome.stop.display_name);
+            setDestinationStopId(destOutcome.stop.stop_id);
+          } else {
+            setDestination(destOutcome.queryUsed || found.destination);
+            setDestinationStopId(null);
+            if (destOutcome.status === 'ambiguous') {
+              setAmbiguousDest(destOutcome.candidates);
+            }
+          }
+
+          if (origOutcome.status === 'resolved' && destOutcome.status === 'resolved') {
+            if (confidence < 0.55) {
+              setPendingConfirm('plan');
+              const origKn = cleanKannadaStopForSpeech(origOutcome.stop.kannada_name, origOutcome.stop.display_name);
+              const destKn = cleanKannadaStopForSpeech(destOutcome.stop.kannada_name, destOutcome.stop.display_name);
+              const confirmMsg = `ನಾನು ${origKn} ನಿಂದ ${destKn} ಎಂದು ಕೇಳಿಸಿಕೊಂಡೆ. ಇದು ಸರಿಯೇ?`;
+              setConfirmText(confirmMsg);
+              speak(confirmMsg, language, voiceEnabled);
+            } else {
+              await findRoute(
+                origOutcome.stop.display_name,
+                destOutcome.stop.display_name,
+                false,
+                origOutcome.stop.stop_id,
+                destOutcome.stop.stop_id,
+              );
+            }
+            return;
+          }
+
+          setRoutes([]);
+          setLastPlanResult(null);
+          setNearbyAlternatives([]);
+
+          if (origOutcome.status === 'unresolved' || destOutcome.status === 'unresolved') {
+            const missingParts: string[] = [];
+            if (origOutcome.status === 'unresolved') missingParts.push(`‘${origOutcome.queryUsed}’`);
+            if (destOutcome.status === 'unresolved') missingParts.push(`‘${destOutcome.queryUsed}’`);
+            const errMsg = `${missingParts.join(' ಮತ್ತು ')} ನಿಲ್ದಾಣವು GTFS ಪಟ್ಟಿಯಲ್ಲಿ ಸಿಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಸಲಹೆಗಳಿಂದ ಆರಿಸಿ ಅಥವಾ ಸ್ಪಷ್ಟವಾಗಿ ಹೇಳಿ.`;
+            setError(errMsg);
+            setStatus('Stop not matched');
+            speak(errMsg, language, voiceEnabled);
+            return;
+          }
+
+          const hasFuzzy =
+            origOutcome.matchStage === 'fuzzy_candidate' || destOutcome.matchStage === 'fuzzy_candidate';
+          const ambigSpeech = hasFuzzy
+            ? 'ನೀವು ಹೇಳಿದ ನಿಲ್ದಾಣಕ್ಕೆ ಹತ್ತಿರದ ಆಯ್ಕೆಗಳು ಸಿಕ್ಕಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಖಚಿತಪಡಿಸಿ.'
+            : 'ಈ ಹೆಸರಿನ ಹಲವು ಬಸ್ ನಿಲ್ದಾಣಗಳಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಸರಿಯಾದ ನಿಲ್ದಾಣವನ್ನು ಆಯ್ಕೆ ಮಾಡಿ.';
+          setStatus('Select exact stop');
+          setConfirmText(ambigSpeech);
+          speak(ambigSpeech, language, voiceEnabled);
+        } catch {
+          setOrigin(found.origin);
+          setDestination(found.destination);
+          const errMsg = 'ನಿಲ್ದಾಣಗಳನ್ನು ಪರಿಶೀಲಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಆಯ್ಕೆ ಮಾಡಿ.';
+          setError(errMsg);
+          speak(errMsg, language, voiceEnabled);
+        }
+        return;
+      }
+
       setOrigin(found.origin);
       setOriginStopId(null);
       setDestination(found.destination);
@@ -798,9 +1122,7 @@ export default function App() {
         const confirmMsg =
           language === 'hi-IN'
             ? `मैंने ${found.origin} से ${found.destination} सुना। क्या यह सही है?`
-            : language === 'kn-IN'
-              ? `ನಾನು ${found.origin} ನಿಂದ ${found.destination} ಎಂದು ಕೇಳಿಸಿಕೊಂಡೆ. ಇದು ಸರಿಯೇ?`
-              : `I heard ${found.origin} to ${found.destination}. Is that correct?`;
+            : `I heard ${found.origin} to ${found.destination}. Is that correct?`;
         setConfirmText(confirmMsg);
         speak(confirmMsg, language, voiceEnabled);
       } else {
@@ -811,6 +1133,53 @@ export default function App() {
 
     if (activeRecovery) {
       const recStop = recPhrase || cleaned;
+      if (language === 'kn-IN') {
+        setOrigin(recStop);
+        setOriginStopId(null);
+        setAmbiguousOrigin([]);
+        try {
+          const recOutcome = await resolveVoiceEndpointWithAlternatives(
+            recStop,
+            'Origin',
+            alternatives,
+            (alt) => extractRecoveryStopPhrase(alt) || alt,
+            (q, role) => resolveStopApi(q, role),
+          );
+          if (recOutcome.status === 'unresolved') {
+            setOrigin(recOutcome.queryUsed);
+            const errMsg = `‘${recOutcome.queryUsed}’ ನಿಲ್ದಾಣವು GTFS ಪಟ್ಟಿಯಲ್ಲಿ ಸಿಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಸಲಹೆಗಳಿಂದ ಆರಿಸಿ.`;
+            setError(errMsg);
+            setStatus('Stop not matched');
+            speak(errMsg, language, voiceEnabled);
+            return;
+          }
+          if (recOutcome.status === 'ambiguous') {
+            setOrigin(recOutcome.queryUsed);
+            setAmbiguousOrigin(recOutcome.candidates);
+            const ambigMsg = 'ಈ ಹೆಸರಿನ ಹಲವು ನಿಲ್ದಾಣಗಳಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ನಿಮ್ಮ ಪ್ರಸ್ತುತ ನಿಲ್ದಾಣವನ್ನು ಆಯ್ಕೆ ಮಾಡಿ.';
+            setStatus('Select exact stop');
+            setConfirmText(ambigMsg);
+            speak(ambigMsg, language, voiceEnabled);
+            return;
+          }
+          setOrigin(recOutcome.stop.display_name);
+          setOriginStopId(recOutcome.stop.stop_id);
+          if (activeDestId) {
+            await findRoute(recOutcome.stop.display_name, activeDest, true, recOutcome.stop.stop_id, activeDestId);
+          } else if (activeDest.trim()) {
+            await resolvePeerBeforeAutoPlanKannada('destination', activeDest, recOutcome.stop, true);
+          } else {
+            const origKn = cleanKannadaStopForSpeech(recOutcome.stop.kannada_name, recOutcome.stop.display_name);
+            const askDest = `ನಿಮ್ಮ ಪ್ರಸ್ತುತ ನಿಲ್ದಾಣ ${origKn}. ದಯವಿಟ್ಟು ತಲುಪಬೇಕಾದ ಸ್ಥಳವನ್ನು ತಿಳಿಸಿ.`;
+            setConfirmText(askDest);
+            speak(askDest, language, voiceEnabled);
+          }
+        } catch {
+          setError(`‘${recStop}’ ನಿಲ್ದಾಣವನ್ನು ಪರಿಶೀಲಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ.`);
+        }
+        return;
+      }
+
       setOrigin(recStop);
       setOriginStopId(null);
       if (activeDest.trim() || activeDestId) {
@@ -819,9 +1188,7 @@ export default function App() {
           const confirmMsg =
             language === 'hi-IN'
               ? `मैंने आपका मौजूदा स्टॉप ${recStop} सुना। ${activeDest} तक मार्ग ढूँढें?`
-              : language === 'kn-IN'
-                ? `ನೀವು ಈಗ ${recStop} ನಲ್ಲಿ ಇದ್ದೀರಿ ಎಂದು ಕೇಳಿಸಿತು. ${activeDest} ಗೆ ಮಾರ್ಗ ಹುಡುಕಲೇ?`
-                : `I heard your current stop is ${recStop}. Find a recovery route to ${activeDest}?`;
+              : `I heard your current stop is ${recStop}. Find a recovery route to ${activeDest}?`;
           setConfirmText(confirmMsg);
           speak(
             language === 'en-IN' ? `I heard ${recStop}. Should I find a recovery route?` : confirmMsg,
@@ -835,9 +1202,7 @@ export default function App() {
         const askDest =
           language === 'hi-IN'
             ? `आपका मौजूदा स्टॉप ${recStop} चुना गया। अब अपनी मंज़िल बताइए।`
-            : language === 'kn-IN'
-              ? `ನಿಮ್ಮ ಪ್ರಸ್ತುತ ನಿಲ್ದಾಣ ${recStop}. ದಯವಿಟ್ಟು ತಲುಪಬೇಕಾದ ಸ್ಥಳವನ್ನು ತಿಳಿಸಿ.`
-              : `I heard ${recStop} as your current stop. Now enter your destination below.`;
+            : `I heard ${recStop} as your current stop. Now enter your destination below.`;
         setConfirmText(askDest);
         speak(
           language === 'en-IN' ? `I heard ${recStop}. Please enter your destination below.` : askDest,
@@ -849,6 +1214,59 @@ export default function App() {
     }
 
     const singleQuery = singlePhrase || extractSingleDestinationPhrase(cleaned);
+    if (language === 'kn-IN' && singleQuery) {
+      try {
+        const singleOutcome = await resolveVoiceEndpointWithAlternatives(
+          singleQuery,
+          'Destination',
+          alternatives,
+          (alt) => extractSingleDestinationPhrase(alt) || alt,
+          (q, role) => resolveStopApi(q, role),
+        );
+        if (singleOutcome.status === 'resolved') {
+          setDestination(singleOutcome.stop.display_name);
+          setDestinationStopId(singleOutcome.stop.stop_id);
+          setAmbiguousDest([]);
+          if (activeOriginId) {
+            await findRoute(activeOrigin, singleOutcome.stop.display_name, false, activeOriginId, singleOutcome.stop.stop_id);
+          } else if (activeOrigin.trim()) {
+            await resolvePeerBeforeAutoPlanKannada('origin', activeOrigin, singleOutcome.stop, false);
+          } else {
+            const placeKn = cleanKannadaStopForSpeech(singleOutcome.stop.kannada_name, singleOutcome.stop.display_name);
+            const msg = `ನಿಮ್ಮ ತಲುಪುವ ನಿಲ್ದಾಣ ${placeKn} ಆಯ್ಕೆಯಾಗಿದೆ. ಈಗ ಪ್ರಾರಂಭದ ನಿಲ್ದಾಣವನ್ನು ಆಯ್ಕೆ ಮಾಡಿ.`;
+            setConfirmText(msg);
+            speak(msg, language, voiceEnabled);
+          }
+          return;
+        }
+        if (singleOutcome.status === 'ambiguous') {
+          setDestination(singleOutcome.queryUsed);
+          setDestinationStopId(null);
+          setAmbiguousDest(singleOutcome.candidates);
+          setRoutes([]);
+          setLastPlanResult(null);
+          const msg =
+            singleOutcome.matchStage === 'fuzzy_candidate'
+              ? 'ನೀವು ಹೇಳಿದ ನಿಲ್ದಾಣಕ್ಕೆ ಹತ್ತಿರದ ಆಯ್ಕೆಗಳು ಸಿಕ್ಕಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಖಚಿತಪಡಿಸಿ.'
+              : 'ಈ ಹೆಸರಿನ ಹಲವು ಬಸ್ ನಿಲ್ದಾಣಗಳಿವೆ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ಸರಿಯಾದ ನಿಲ್ದಾಣವನ್ನು ಆಯ್ಕೆ ಮಾಡಿ.';
+          setStatus('Select exact stop');
+          setConfirmText(msg);
+          speak(msg, language, voiceEnabled);
+          return;
+        }
+        setDestination(singleOutcome.queryUsed);
+        setDestinationStopId(null);
+        setAmbiguousDest([]);
+        const errMsg = `‘${singleOutcome.queryUsed}’ ನಿಲ್ದಾಣವು GTFS ಪಟ್ಟಿಯಲ್ಲಿ ಸಿಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಸಲಹೆಗಳಿಂದ ಆರಿಸಿ ಅಥವಾ ಸ್ಪಷ್ಟವಾಗಿ ಹೇಳಿ.`;
+        setError(errMsg);
+        setStatus('Stop not matched');
+        speak(errMsg, language, voiceEnabled);
+        return;
+      } catch {
+        // Fall through to prompt below.
+      }
+    }
+
     // If origin is already locked and user spoke only a destination phrase, keep confirmed origin!
     if ((activeOrigin.trim() || activeOriginId) && singleQuery) {
       setDestination(singleQuery);

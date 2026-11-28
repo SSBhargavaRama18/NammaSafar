@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import unicodedata
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Optional
+
+from app.kannada_stop_resolution import normalize_kannada_text, resolve_kannada_aliases
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_GTFS_DIR = BACKEND_DIR / "data" / "gtfs"
@@ -32,6 +35,7 @@ STOP_ALIASES: dict[str, str] = {
     "मैजेस्टिक": "Kempegowda Bus Station(Majestic/KBS)",
     "केम्पेगौड़ा बस स्टेशन": "Kempegowda Bus Station(Majestic/KBS)",
     "ಮೆಜೆಸ್ಟಿಕ್": "Kempegowda Bus Station(Majestic/KBS)",
+    "mejestik": "Kempegowda Bus Station(Majestic/KBS)",
     "ಕೆಂಪೇಗೌಡ ಬಸ್ ನಿಲ್ದಾಣ": "Kempegowda Bus Station(Majestic/KBS)",
     "electronic city": "Electronic City",
     "electronic city phase 1": "Electronic City",
@@ -47,9 +51,14 @@ STOP_ALIASES: dict[str, str] = {
     "city market": "KR Market",
     "के आर मार्केट": "KR Market",
     "ಕೆ ಆರ್ ಮಾರ್ಕೆಟ್": "KR Market",
+    "ಕೆಆರ್ ಮಾರ್ಕೆಟ್": "KR Market",
+    "ಕೆಆರ್ ಮಾರುಕಟ್ಟೆ": "KR Market",
+    "ಕೆ ಆರ್ ಮಾರುಕಟ್ಟೆ": "KR Market",
+    "ಸಿಟಿ ಮಾರ್ಕೆಟ್": "KR Market",
     "indiranagar": "Indiranagara",
     "इंदिरानगर": "Indiranagara",
     "ಇಂದಿರಾನಗರ": "Indiranagara",
+    "ಇಂದಿರಾ ನಗರ": "Indiranagara",
     "whitefield": "White field Bus Stand",
     "white field": "White field Bus Stand",
     "व्हाइटफील्ड": "White field Bus Stand",
@@ -154,10 +163,11 @@ _WORD_EQUIVALENTS: dict[str, str] = {
 
 
 def normalize_text(value: Optional[str]) -> str:
-    """Normalize text for case- and punctuation-insensitive matching while preserving Indic scripts."""
+    """Normalize text with Unicode NFC, case folding, and punctuation cleanup while preserving Indic scripts."""
     if not value:
         return ""
-    cleaned = _ZERO_WIDTH_RE.sub("", value)
+    cleaned = unicodedata.normalize("NFC", value)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
     cleaned = _PUNCT_RE.sub(" ", cleaned)
     cleaned = _SPACE_RE.sub(" ", cleaned).strip().lower()
     return cleaned
@@ -233,6 +243,8 @@ _INDIC_LOANWORDS: dict[str, str] = {
     "ಕ್ರಾಸ್": "cross",
     "ಅಡ್ಡರಸ್ತೆ": "cross",
     "ಮಾರ್ಕೆಟ್": "market",
+    "ಮಾರುಕಟ್ಟೆ": "market",
+    "ಮಾರುಕಟ್ಟ": "market",
     "ಲೇಔಟ್": "layout",
     "ಪಾರ್ಕ್": "park",
     "ಟೆಕ್": "tech",
@@ -247,6 +259,16 @@ _INDIC_LOANWORDS: dict[str, str] = {
     "ಆಸ್ಪತ್ರೆ": "hospital",
     "ರೈಲ್ವೆ": "railway",
     "ನಗರ": "nagara",
+    "ಫೀಲ್ಡ್": "field",
+    "ಬೋರ್ಡ್": "board",
+    "ಟೌನ್": "town",
+    "ಹಳ್ಳಿ": "halli",
+    "ಪಾಳ್ಯ": "palya",
+    "ಪುರ": "pura",
+    "ಪುರಂ": "puram",
+    "ರಸ್ತೆ": "road",
+    "ವೃತ್ತ": "circle",
+    "ಮೇನ್": "main",
     "ಆರ್": "r",
     "ಆರ್ಆರ್": "rr",
     "ರಾಜರಾಜೇಶ್ವರಿ": "rajarajeshwari",
@@ -254,6 +276,13 @@ _INDIC_LOANWORDS: dict[str, str] = {
     "ಮಾನಸ": "manasa",
     "ಪೆಟ್ರೋಲ್": "petrol",
     "ಬಂಕ್": "bunk",
+    "ಕೆ": "k",
+    "ಸಿ": "c",
+    "ಎ": "a",
+    "ಬಿ": "b",
+    "ಎಸ್": "s",
+    "ಎಂ": "m",
+    "ಟಿ": "t",
     "ಬಿಟಿಎಂ": "btm",
     "ಎಚ್‌ಎಸ್‌ಆರ್": "hsr",
     "ಎಚ್ಎಸ್ಆರ್": "hsr",
@@ -480,24 +509,52 @@ def expand_query_variants(raw_query: str) -> list[str]:
     alias = STOP_ALIASES.get(norm)
     if alias:
         add(alias)
+    for kn_alias in resolve_kannada_aliases(raw_query):
+        add(kn_alias)
     add(norm)
     add_initial_variants(norm)
 
     # Preserve exact English variant sequence while adding Devanagari/Kannada support only for Indic queries.
     has_indic = bool(_DEVANAGARI_RE.search(norm) or _KANNADA_RE.search(norm))
     if has_indic:
+        kn_info = normalize_kannada_text(raw_query, strip_postpositions=True)
         stemmed = _strip_indic_case_suffix(norm)
+        source_texts = [norm]
+        for kn_var in kn_info["variants"]:  # type: ignore[index]
+            kn_norm = normalize_text(str(kn_var))
+            if kn_norm:
+                for kn_alias in resolve_kannada_aliases(kn_norm):
+                    add(kn_alias)
+                add(kn_norm)
+                if kn_norm not in source_texts:
+                    source_texts.append(kn_norm)
         if stemmed != norm:
             stemmed_alias = STOP_ALIASES.get(stemmed)
             if stemmed_alias:
                 add(stemmed_alias)
             add(stemmed)
-        for source_text in (norm, stemmed) if stemmed != norm else (norm,):
+            if stemmed not in source_texts:
+                source_texts.append(stemmed)
+            if norm.endswith("ಗೆ") and stemmed.endswith("ಿ") and len(stemmed) > 2:
+                virama_stem = stemmed[:-1] + "್"
+                collapsed_geminate = re.sub(r"(.)\u0ccd\1\u0ccd$", lambda m: f"{m.group(1)}\u0ccd", virama_stem)
+                for vs in (virama_stem, collapsed_geminate):
+                    vs_alias = STOP_ALIASES.get(vs)
+                    if vs_alias:
+                        add(vs_alias)
+                    for kn_alias in resolve_kannada_aliases(vs):
+                        add(kn_alias)
+                    add(vs)
+                    if vs not in source_texts:
+                        source_texts.append(vs)
+        for source_text in source_texts:
             latin = indic_to_latin(source_text)
             if latin:
                 latin_alias = STOP_ALIASES.get(latin)
                 if latin_alias:
                     add(latin_alias)
+                for kn_alias in resolve_kannada_aliases(latin):
+                    add(kn_alias)
                 add(latin)
                 add_initial_variants(latin)
                 # Try word-level spelling variants on transliterated text too (e.g. "jayanagar" -> "jayanagara").

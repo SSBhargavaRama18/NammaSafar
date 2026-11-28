@@ -1,9 +1,11 @@
-import { HealthResponse, StopCandidate } from '../types/transit';
+import { HealthResponse, StopCandidate, StopResolutionResponse } from '../types/transit';
 import {
   ParsedRouteApiOutcome,
   parseRouteApiPayload,
   ROUTE_LOAD_FALLBACK_ERROR,
 } from './speechEngine';
+
+export type { StopResolutionResponse };
 
 export async function fetchHealth(): Promise<HealthResponse> {
   const res = await fetch('/api/health');
@@ -23,6 +25,40 @@ export async function searchStopsApi(
   if (!res.ok) return [];
   const data = (await res.json()) as { stops?: StopCandidate[] };
   return data.stops || [];
+}
+
+export async function resolveStopApi(
+  query: string,
+  role: 'Origin' | 'Destination' | 'Stop' = 'Stop',
+  signal?: AbortSignal,
+): Promise<StopResolutionResponse> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    return {
+      query: '',
+      resolved: null,
+      candidates: [],
+      match_stage: 'not_found',
+      ambiguous: false,
+      normalized_query: '',
+    };
+  }
+  const res = await fetch(
+    `/api/stops/resolve?q=${encodeURIComponent(trimmed)}&role=${encodeURIComponent(role)}`,
+    { signal },
+  );
+  if (!res.ok) {
+    const fallbackStops = await searchStopsApi(trimmed, 8, signal);
+    return {
+      query: trimmed,
+      resolved: fallbackStops.length === 1 ? fallbackStops[0] : null,
+      candidates: fallbackStops,
+      match_stage: fallbackStops.length > 0 ? 'search_fallback' : 'not_found',
+      ambiguous: fallbackStops.length > 0,
+      normalized_query: trimmed,
+    };
+  }
+  return (await res.json()) as StopResolutionResponse;
 }
 
 export type PlanOrRecoverParams = {

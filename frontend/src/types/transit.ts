@@ -34,6 +34,15 @@ export type StopCandidate = {
   platform_hint?: string | null;
 };
 
+export type StopResolutionResponse = {
+  query: string;
+  resolved: StopCandidate | null;
+  candidates: StopCandidate[];
+  match_stage: string;
+  ambiguous: boolean;
+  normalized_query: string;
+};
+
 export type SegmentEndpoint = {
   stop_id: string;
   stop_name: string;

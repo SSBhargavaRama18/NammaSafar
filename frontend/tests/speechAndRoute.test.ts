@@ -4,7 +4,9 @@ import {
   analyzeHindiConfusableSpeech,
   buildRouteSummarySpeech,
   extractPlacesFromTranscript,
+  extractSingleDestinationPhrase,
   formatSpokenFare,
+  resolveVoiceEndpointWithAlternatives,
 } from '../src/services/speechEngine';
 import {
   formatDisplayTime,
@@ -30,6 +32,22 @@ test('extracts origin and destination across Hindi, mixed-script, Kannada, and E
   assert.deepEqual(extractPlacesFromTranscript('ಮೆಜೆಸ್ಟಿಕ್ನಿಂದ ಎಲೆಕ್ಟ್ರಾನಿಕ್ ಸಿಟಿಗೆ ಹೋಗಬೇಕು'), {
     origin: 'ಮೆಜೆಸ್ಟಿಕ್',
     destination: 'ಎಲೆಕ್ಟ್ರಾನಿಕ್ ಸಿಟಿ',
+  });
+  assert.deepEqual(extractPlacesFromTranscript('ಕೋರಮಂಗಲ ದಿಂದ ಕೆಆರ್ ಮಾರ್ಕೆಟ್ ರೇಟ್ 226'), {
+    origin: 'ಕೋರಮಂಗಲ',
+    destination: 'ಕೆಆರ್ ಮಾರ್ಕೆಟ್ ರೇಟ್ 226',
+  });
+  assert.deepEqual(extractPlacesFromTranscript('ಕೋರಮಂಗಲದಿಂದ ಕೆಆರ್ ಮಾರ್ಕೆಟ್ಟಿಗೆ ಹೋಗ್ತಾ ಇದ್ದೇನೆ'), {
+    origin: 'ಕೋರಮಂಗಲ',
+    destination: 'ಕೆಆರ್ ಮಾರ್ಕೆಟ್',
+  });
+  assert.deepEqual(extractPlacesFromTranscript('ಮೆಜೆಸ್ಟಿಕ್‌ನಿಂದ ಸಿಲ್ಕ್ ಬೋರ್ಡಿಗೆ ಹೋಗಬೇಕು'), {
+    origin: 'ಮೆಜೆಸ್ಟಿಕ್',
+    destination: 'ಸಿಲ್ಕ್ ಬೋರ್ಡ್',
+  });
+  assert.deepEqual(extractPlacesFromTranscript('ಮೆಜೆಸ್ಟಿಕ್ ಟು ಕೆಆರ್ ಮಾರ್ಕೆಟ್'), {
+    origin: 'ಮೆಜೆಸ್ಟಿಕ್',
+    destination: 'ಕೆಆರ್ ಮಾರ್ಕೆಟ್',
   });
   assert.deepEqual(extractPlacesFromTranscript('From Majestic to Electronic City please'), {
     origin: 'Majestic',
@@ -221,4 +239,95 @@ test('timing, wait breakdown, after-midnight formatting, and labeled bus frequen
     getSegmentFrequencyLabel(route.segments[1]),
     'Bus 401-R: 68 trips from 11:28 (96 total/day)',
   );
+});
+
+test('extracts Kannada Indiranagara variants and prevents auto-selecting fuzzy or unresolved stops', async () => {
+  assert.deepEqual(extractPlacesFromTranscript('ಕೋರಮಂಗಲ ದಿಂದ ಇಂದ್ರನಗರಕ್ಕೆ ಹೋಗಬೇಕು'), {
+    origin: 'ಕೋರಮಂಗಲ',
+    destination: 'ಇಂದ್ರನಗರ',
+  });
+  assert.deepEqual(extractPlacesFromTranscript('ಕೋರಮಂಗಲದಿಂದ ಇಂದ್ರಾ ನಗರಕ್ಕೆ ಹೋಗ್ಬೇಕು'), {
+    origin: 'ಕೋರಮಂಗಲ',
+    destination: 'ಇಂದ್ರಾ ನಗರ',
+  });
+  assert.equal(extractSingleDestinationPhrase('ಇಂದ್ರನಗರಕ್ಕೆ ಹೋಗಬೇಕು'), 'ಇಂದ್ರನಗರ');
+
+  const indiraStop = {
+    stop_id: 'AfaWVDCH',
+    display_name: 'Indiranagara (#28488)',
+    stop_name: 'Indiranagara',
+    kannada_name: 'ಇಂದಿರಾನಗರ',
+    trip_count: 340,
+    route_count: 14,
+    sample_routes: ['201-R'],
+    sample_headsigns: ['Indiranagara'],
+  };
+
+  // Single fuzzy candidate MUST remain ambiguous for confirmation rather than auto-resolving.
+  const fuzzyOutcome = await resolveVoiceEndpointWithAlternatives(
+    'Indiranagarxx',
+    'Destination',
+    undefined,
+    (alt) => alt,
+    async (query) => ({
+      query,
+      resolved: null,
+      candidates: [indiraStop],
+      match_stage: 'fuzzy_candidate',
+      ambiguous: true,
+      normalized_query: 'indiranagarxx',
+    }),
+  );
+  assert.equal(fuzzyOutcome.status, 'ambiguous');
+  if (fuzzyOutcome.status === 'ambiguous') {
+    assert.equal(fuzzyOutcome.matchStage, 'fuzzy_candidate');
+    assert.equal(fuzzyOutcome.candidates[0].stop_id, 'AfaWVDCH');
+  }
+
+  // Missing primary Kannada stop recovers from Web Speech alternatives when present.
+  const recoveredOutcome = await resolveVoiceEndpointWithAlternatives(
+    'ಅಜ್ಞಾತ ಪದ',
+    'Destination',
+    [{ transcript: 'ಕೋರಮಂಗಲ ದಿಂದ ಅಜ್ಞಾತ ಪದ' }, { transcript: 'ಕೋರಮಂಗಲ ದಿಂದ ಇಂದ್ರನಗರ' }],
+    (alt) => extractPlacesFromTranscript(alt)?.destination || null,
+    async (query) =>
+      query === 'ಇಂದ್ರನಗರ'
+        ? {
+            query,
+            resolved: indiraStop,
+            candidates: [],
+            match_stage: 'kannada_alias',
+            ambiguous: false,
+            normalized_query: query,
+          }
+        : {
+            query,
+            resolved: null,
+            candidates: [],
+            match_stage: 'not_found',
+            ambiguous: false,
+            normalized_query: query,
+          },
+  );
+  assert.equal(recoveredOutcome.status, 'resolved');
+  if (recoveredOutcome.status === 'resolved') {
+    assert.equal(recoveredOutcome.stop.stop_id, 'AfaWVDCH');
+  }
+
+  // Totally unmatched Kannada text returns unresolved so UI does not call /api/plan with raw text.
+  const unresolvedOutcome = await resolveVoiceEndpointWithAlternatives(
+    'ಅಜ್ಞಾತಸ್ಥಳ',
+    'Destination',
+    undefined,
+    (alt) => alt,
+    async (query) => ({
+      query,
+      resolved: null,
+      candidates: [],
+      match_stage: 'not_found',
+      ambiguous: false,
+      normalized_query: query,
+    }),
+  );
+  assert.equal(unresolvedOutcome.status, 'unresolved');
 });

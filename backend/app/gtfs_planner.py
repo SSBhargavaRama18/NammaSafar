@@ -17,6 +17,7 @@ from app.gtfs_common import (
     DEFAULT_TIMEZONE,
     SOURCE_LICENCE,
     SOURCE_README_URL,
+    STOP_ALIASES,
     compact_text,
     expand_query_variants,
     format_inr,
@@ -29,6 +30,12 @@ from app.gtfs_common import (
     paise_to_rupees_decimal,
     parse_departure_time_seconds,
     parse_service_date,
+)
+from app.kannada_stop_resolution import (
+    contains_kannada,
+    nfc_normalize,
+    normalize_kannada_text,
+    resolve_kannada_aliases,
 )
 
 
@@ -366,8 +373,12 @@ def _fuzzy_match_distinctive_stop_norms(
     return [item[1] for item in scored[:12]]
 
 
-def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
-    """Search boardable GTFS stops using aliases, spelling variations, translations, and safe fuzzy fallback."""
+def _search_stops_internal(
+    conn: Any,
+    query: str,
+    limit: int = 10,
+) -> tuple[list[StopRecord], set[str], set[str]]:
+    """Search boardable GTFS stops and return (ranked_stops, edit_fuzzy_ids, subphrase_ids)."""
     bounded_limit = max(1, min(limit, 25))
     raw = (query or "").strip()
     if not raw:
@@ -380,11 +391,11 @@ def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
             """,
             (bounded_limit,),
         ).fetchall()
-        return _attach_duplicate_counts(conn, rows)
+        return _attach_duplicate_counts(conn, rows), set(), set()
 
     variants = expand_query_variants(raw)
     if not variants:
-        return []
+        return [], set(), set()
     compact_variants = [v.replace(" ", "") for v in variants if v.replace(" ", "")]
     primary_variant = variants[0]
     raw_norm = normalize_text(raw)
@@ -408,18 +419,19 @@ def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
             like_clauses.append("s.stop_name_norm LIKE ?")
             params.append(rr_pat)
 
-    like_clauses.append(
-        """
-        EXISTS (
-            SELECT 1 FROM translations t
-            WHERE t.table_name = 'stops'
-              AND t.field_name = 'stop_name'
-              AND t.record_id = s.stop_id
-              AND t.translation_norm LIKE ?
+    for tpat in {raw_norm, *(v for v in variants if contains_kannada(v))}:
+        like_clauses.append(
+            """
+            EXISTS (
+                SELECT 1 FROM translations t
+                WHERE t.table_name = 'stops'
+                  AND t.field_name = 'stop_name'
+                  AND t.record_id = s.stop_id
+                  AND t.translation_norm LIKE ?
+            )
+            """
         )
-        """
-    )
-    params.append(f"%{raw_norm}%")
+        params.append(f"%{tpat}%")
 
     sql = f"""
         SELECT s.*
@@ -432,24 +444,122 @@ def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
     """
     candidates = conn.execute(sql, params).fetchall()
 
-    # Translation lookup for stops matched via translations table.
-    cand_ids = [r["stop_id"] for r in candidates]
-    translations_by_stop: dict[str, list[str]] = defaultdict(list)
-    if cand_ids:
-        placeholders = ",".join("?" for _ in cand_ids)
-        for trow in conn.execute(
-            f"""
-            SELECT record_id, translation_norm
-            FROM translations
-            WHERE table_name = 'stops' AND field_name = 'stop_name' AND record_id IN ({placeholders})
-            """,
-            cand_ids,
-        ):
-            translations_by_stop[trow["record_id"]].append(trow["translation_norm"])
+    variant_distinctive = [set(_distinctive_tokens(v)) for v in variants if _distinctive_tokens(v)]
 
-    # Safe fuzzy fallback when LIKE produced zero candidates (never matching only on generic "Nagar").
-    fuzzy_matched_ids: set[str] = set()
-    if not candidates:
+    def _has_token_boundary_or_prefix(snorm: str, stop_dtoks: list[str]) -> bool:
+        if any(f" {v} " in f" {snorm} " for v in variants):
+            return True
+        for dt in variant_distinctive:
+            if all(
+                any(
+                    st == qt or (len(qt) >= 3 and (st.startswith(qt) or qt.startswith(st)))
+                    for st in stop_dtoks
+                )
+                for qt in dt
+            ):
+                return True
+        return False
+
+    def _load_translations(rows_in: list[Any]) -> dict[str, list[str]]:
+        tmap: dict[str, list[str]] = defaultdict(list)
+        c_ids = [r["stop_id"] for r in rows_in]
+        if c_ids:
+            ph = ",".join("?" for _ in c_ids)
+            for trow in conn.execute(
+                f"""
+                SELECT record_id, translation_norm
+                FROM translations
+                WHERE table_name = 'stops' AND field_name = 'stop_name' AND record_id IN ({ph})
+                """,
+                c_ids,
+            ):
+                tmap[trow["record_id"]].append(trow["translation_norm"])
+        return tmap
+
+    def _score_rows(
+        rows_in: list[Any],
+        fallback_ids: set[str],
+    ) -> list[tuple[tuple[int, int, int, int, str, str], Any]]:
+        translations_by_stop = _load_translations(rows_in)
+        scored: list[tuple[tuple[int, int, int, int, str, str], Any]] = []
+        for row in rows_in:
+            sid = row["stop_id"]
+            scode = row["stop_code"] or ""
+            snorm = row["stop_name_norm"] or ""
+            scompact = row["stop_name_compact"] or ""
+            knorm = row["kannada_name_norm"] or ""
+            t_norms = translations_by_stop.get(sid, [])
+            stop_toks_collapsed = _collapse_single_initials(snorm.split())
+            stop_toks = set(stop_toks_collapsed)
+            stop_dtoks = [t for t in stop_toks_collapsed if t not in _GENERIC_AREA_TOKENS]
+
+            if sid == raw or (scode and scode == raw):
+                tier = 0
+            elif snorm == primary_variant or knorm == raw_norm or raw_norm in t_norms:
+                tier = 1
+            elif snorm in variants or scompact in compact_variants or any(v in t_norms for v in variants):
+                tier = 2
+            elif rr_locality:
+                has_rr_tok = "rr" in stop_toks
+                has_rj = "rajarajeshwari" in stop_toks or "rajeshwarinagara" in stop_toks
+                if prefers_rajarajeshwari:
+                    if has_rj:
+                        tier = 2
+                    elif snorm.startswith("rr nagara") or snorm.startswith("rr nagar"):
+                        tier = 3
+                    elif has_rr_tok:
+                        tier = 4
+                    else:
+                        continue
+                else:
+                    if snorm.startswith("rr nagara") or snorm.startswith("rr nagar"):
+                        tier = 2
+                    elif "rr nagara" in snorm or "rr nagar" in snorm:
+                        tier = 3 if int(row["trip_count"] or 0) >= 5 else 4
+                    elif has_rj or has_rr_tok:
+                        tier = 3
+                    else:
+                        continue
+            elif any(snorm.startswith(v) or scompact.startswith(cv) for v, cv in zip(variants, compact_variants)):
+                tier = 3
+            elif any(dt.issubset(stop_toks) for dt in variant_distinctive):
+                tier = 3
+            elif any(f" {v}" in f" {snorm}" for v in variants):
+                tier = 4
+            else:
+                tier = 5
+
+            distinctive_hits = max(
+                (len(dt & stop_toks) for dt in variant_distinctive),
+                default=0,
+            )
+
+            # Reject accidental mid-word SQL LIKE artifacts unless explicitly surfaced by fuzzy/subphrase fallback.
+            if (
+                tier == 5
+                and sid not in fallback_ids
+                and variant_distinctive
+                and distinctive_hits == 0
+                and not _has_token_boundary_or_prefix(snorm, stop_dtoks)
+                and knorm != raw_norm
+                and not any(raw_norm in tn for tn in t_norms)
+            ):
+                continue
+
+            scored.append(
+                (
+                    (tier, -distinctive_hits, -int(row["trip_count"] or 0), len(row["stop_name"]), row["stop_name"], sid),
+                    row,
+                )
+            )
+        return scored
+
+    edit_fuzzy_ids: set[str] = set()
+    subphrase_matched_ids: set[str] = set()
+    scored_rows = _score_rows(candidates, set()) if candidates else []
+
+    # Safe fuzzy fallback when direct SQL produced zero *accepted* matches (including when LIKE artifacts scored None).
+    if not scored_rows:
         all_rows = conn.execute(
             """
             SELECT stop_id, stop_name_norm, kannada_name_norm
@@ -469,117 +579,134 @@ def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
             for sid in norm_to_ids[cn]:
                 if sid not in matched_ids:
                     matched_ids.append(sid)
-        fuzzy_matched_ids = set(matched_ids[:40])
+        edit_fuzzy_ids = set(matched_ids[:40])
         if matched_ids:
             placeholders = ",".join("?" for _ in matched_ids[:40])
-            candidates = conn.execute(
+            fuzzy_rows = conn.execute(
                 f"SELECT * FROM stops WHERE stop_id IN ({placeholders}) ORDER BY trip_count DESC",
                 matched_ids[:40],
             ).fetchall()
+            scored_rows = _score_rows(fuzzy_rows, edit_fuzzy_ids)
 
-    variant_distinctive = [set(_distinctive_tokens(v)) for v in variants if _distinctive_tokens(v)]
+    # Subphrase / trailing-ASR-noise recovery ONLY when direct & fuzzy lookup found zero accepted stops
+    # (e.g. spoken Kannada "ಕೆಆರ್ ಮಾರ್ಕೆಟ್ ರೇಟ್ 226" -> "kr market ret 226" -> matches "KR Market").
+    if not scored_rows:
+        sub_phrases: list[str] = []
+        seen_sub: set[str] = set()
+        for v in variants:
+            toks = _collapse_single_initials(v.split())
+            if len(toks) < 2:
+                continue
+            slices: list[list[str]] = [toks[:k] for k in range(len(toks) - 1, 0, -1)]
+            for span in range(len(toks) - 1, 1, -1):
+                for start in range(1, len(toks) - span + 1):
+                    slices.append(toks[start : start + span])
+            for sl in slices:
+                phrase = " ".join(sl).strip()
+                if not phrase or phrase in seen_sub:
+                    continue
+                if all(t.isdigit() or t in _GENERIC_AREA_TOKENS for t in sl):
+                    continue
+                if len(sl) == 1:
+                    single_tok = sl[0]
+                    if single_tok.isdigit() or single_tok in _GENERIC_AREA_TOKENS:
+                        continue
+                    if phrase not in STOP_ALIASES and not resolve_kannada_aliases(phrase) and len(single_tok) < 5:
+                        continue
+                seen_sub.add(phrase)
+                sub_phrases.append(phrase)
 
-    def _has_token_boundary_or_prefix(snorm: str, stop_dtoks: list[str]) -> bool:
-        if any(f" {v} " in f" {snorm} " for v in variants):
-            return True
-        for dt in variant_distinctive:
-            if all(
-                any(
-                    st == qt or (len(qt) >= 3 and (st.startswith(qt) or qt.startswith(st)))
-                    for st in stop_dtoks
+        for phrase in sub_phrases[:12]:
+            alias_targets = list(resolve_kannada_aliases(phrase))
+            if not alias_targets and STOP_ALIASES.get(phrase):
+                alias_targets = [STOP_ALIASES[phrase]]
+            targets = [normalize_text(t) for t in alias_targets] if alias_targets else [phrase]
+            sub_clauses: list[str] = []
+            sub_params: list[Any] = []
+            for t in targets:
+                sub_clauses.extend(
+                    [
+                        "stop_name_norm = ?",
+                        "stop_name_norm LIKE ?",
+                        "stop_name_norm LIKE ?",
+                        "kannada_name_norm = ?",
+                        "kannada_name_norm LIKE ?",
+                        """EXISTS (
+                            SELECT 1 FROM translations tr
+                            WHERE tr.table_name = 'stops'
+                              AND tr.field_name = 'stop_name'
+                              AND tr.record_id = stops.stop_id
+                              AND tr.translation_norm LIKE ?
+                        )""",
+                    ]
                 )
-                for qt in dt
-            ):
-                return True
-        return False
+                sub_params.extend([t, f"{t} %", f"% {t} %", t, f"%{t}%", f"%{t}%"])
+            matched = conn.execute(
+                f"""
+                SELECT * FROM stops
+                WHERE trip_count > 0
+                  AND COALESCE(location_type, '') != '1'
+                  AND ({' OR '.join(sub_clauses)})
+                ORDER BY trip_count DESC, LENGTH(stop_name) ASC
+                LIMIT 40
+                """,
+                sub_params,
+            ).fetchall()
+            if matched:
+                subphrase_matched_ids.update(r["stop_id"] for r in matched)
+                scored_rows = _score_rows(matched, subphrase_matched_ids)
+                if scored_rows:
+                    break
 
-    def score_row(row: Any) -> Optional[tuple[int, int, int, int, str, str]]:
-        sid = row["stop_id"]
-        scode = row["stop_code"] or ""
-        snorm = row["stop_name_norm"] or ""
-        scompact = row["stop_name_compact"] or ""
-        knorm = row["kannada_name_norm"] or ""
-        t_norms = translations_by_stop.get(sid, [])
-        stop_toks_collapsed = _collapse_single_initials(snorm.split())
-        stop_toks = set(stop_toks_collapsed)
-        stop_dtoks = [t for t in stop_toks_collapsed if t not in _GENERIC_AREA_TOKENS]
-
-        if sid == raw or (scode and scode == raw):
-            tier = 0
-        elif snorm == primary_variant or knorm == raw_norm or raw_norm in t_norms:
-            tier = 1
-        elif snorm in variants or scompact in compact_variants or any(v in t_norms for v in variants):
-            tier = 2
-        elif rr_locality:
-            has_rr_tok = "rr" in stop_toks
-            has_rj = "rajarajeshwari" in stop_toks or "rajeshwarinagara" in stop_toks
-            if prefers_rajarajeshwari:
-                if has_rj:
-                    tier = 2
-                elif snorm.startswith("rr nagara") or snorm.startswith("rr nagar"):
-                    tier = 3
-                elif has_rr_tok:
-                    tier = 4
-                else:
-                    return None
-            else:
-                if snorm.startswith("rr nagara") or snorm.startswith("rr nagar"):
-                    tier = 2
-                elif "rr nagara" in snorm or "rr nagar" in snorm:
-                    # Keep multi-trip petrol bunk / named RR Nagara stops ahead of 1-trip resort stops,
-                    # and place Rajarajeshwari/RR landmarks cleanly right after RR Nagara Petrol Bunk.
-                    tier = 3 if int(row["trip_count"] or 0) >= 5 else 4
-                elif has_rj or has_rr_tok:
-                    tier = 3
-                else:
-                    return None
-        elif any(snorm.startswith(v) or scompact.startswith(cv) for v, cv in zip(variants, compact_variants)):
-            tier = 3
-        elif any(dt.issubset(stop_toks) for dt in variant_distinctive):
-            tier = 3
-        elif any(f" {v}" in f" {snorm}" for v in variants):
-            tier = 4
-        else:
-            tier = 5
-
-        distinctive_hits = max(
-            (len(dt & stop_toks) for dt in variant_distinctive),
-            default=0,
-        )
-
-        # Reject accidental mid-word SQL LIKE artifacts (e.g. 'ara nagar' matching 'mahadeshw[ara nagar]a').
-        if (
-            tier == 5
-            and sid not in fuzzy_matched_ids
-            and variant_distinctive
-            and distinctive_hits == 0
-            and not _has_token_boundary_or_prefix(snorm, stop_dtoks)
-            and knorm != raw_norm
-            and not any(raw_norm in tn for tn in t_norms)
-        ):
-            return None
-
-        return (tier, -distinctive_hits, -int(row["trip_count"] or 0), len(row["stop_name"]), row["stop_name"], sid)
-
-    scored_rows: list[tuple[tuple[int, int, int, int, str, str], Any]] = []
-    for row in candidates:
-        key = score_row(row)
-        if key is not None:
-            scored_rows.append((key, row))
     scored_rows.sort(key=lambda item: item[0])
     ranked = [item[1] for item in scored_rows[:bounded_limit]]
-    return _attach_duplicate_counts(conn, ranked)
+    attached = _attach_duplicate_counts(conn, ranked)
+    return attached, edit_fuzzy_ids, subphrase_matched_ids
 
 
-def resolve_stop_input(
+def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
+    """Search boardable GTFS stops using aliases, spelling variations, translations, and safe fuzzy fallback."""
+    ranked, _, _ = _search_stops_internal(conn, query, limit=limit)
+    return ranked
+
+
+@dataclass
+class StopResolutionResult:
+    """Structured result of staged GTFS stop resolution."""
+
+    resolved: Optional[StopRecord]
+    candidates: list[StopRecord]
+    match_stage: str
+    ambiguous: bool
+    normalized_query: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resolved": self.resolved.to_dict() if self.resolved else None,
+            "candidates": [c.to_dict() for c in self.candidates],
+            "match_stage": self.match_stage,
+            "ambiguous": self.ambiguous,
+            "normalized_query": self.normalized_query,
+        }
+
+
+def resolve_stop_with_stage(
     conn: Any,
     query: Optional[str],
-    stop_id: Optional[str],
-    role_label: str,
-) -> tuple[Optional[StopRecord], list[StopRecord]]:
-    """
-    Resolve a stop_id or free-text stop query using shared stop-resolution logic.
-    Returns (resolved_stop, ambiguous_candidates).
+    stop_id: Optional[str] = None,
+    role_label: str = "Stop",
+    *,
+    raise_on_not_found: bool = True,
+) -> StopResolutionResult:
+    """Resolve a stop via explicit priority stages; never auto-picks fuzzy matches.
+
+    Stages:
+    1. exact_id / exact_canonical
+    2. normalized_name
+    3. gtfs_translation
+    4. kannada_alias
+    5. transliteration
+    6. fuzzy_candidate (always requires user confirmation even for 1 candidate)
     """
     if stop_id:
         row = conn.execute("SELECT * FROM stops WHERE stop_id = ?", (stop_id.strip(),)).fetchone()
@@ -595,29 +722,62 @@ def resolve_stop_input(
                 code="UNSERVICED_STOP",
                 message=f"'{row['stop_name']}' ({stop_id}) is a station container or has no scheduled bus departures in this feed.",
             )
-        return _attach_duplicate_counts(conn, [row])[0], []
+        stop = _attach_duplicate_counts(conn, [row])[0]
+        return StopResolutionResult(
+            resolved=stop,
+            candidates=[stop],
+            match_stage="exact_id",
+            ambiguous=False,
+            normalized_query=stop.stop_name,
+        )
 
     text = (query or "").strip()
     if not text:
         raise PlannerError(status_code=400, code="MISSING_STOP", message=f"Please enter a {role_label} stop.")
 
-    candidates = search_stops(conn, text, limit=15)
+    kn_info = normalize_kannada_text(text, strip_postpositions=True)
+    kn_trans_variants = [str(v) for v in kn_info["translation_variants"]]  # type: ignore[index]
+    kn_trans_norms = [normalize_text(v) for v in kn_trans_variants if normalize_text(v)]
+    kn_variants = [str(v) for v in kn_info["variants"]]  # type: ignore[index]
+    kn_norms = [normalize_text(v) for v in kn_variants if normalize_text(v)]
+    normalized_display = str(kn_info["normalized"] or text)
+
+    candidates, edit_fuzzy_ids, subphrase_ids = _search_stops_internal(conn, text, limit=15)
     if not candidates:
-        raise PlannerError(
-            status_code=404,
-            code="STOP_NOT_FOUND",
-            message=f"I couldn't match '{text}' to a BMTC stop in the imported feed.",
-            extra={"role": role_label, "query": text},
+        if raise_on_not_found:
+            raise PlannerError(
+                status_code=404,
+                code="STOP_NOT_FOUND",
+                message=f"I couldn't match '{text}' to a BMTC stop in the imported feed.",
+                extra={"role": role_label, "query": text, "normalized_query": normalized_display},
+            )
+        return StopResolutionResult(
+            resolved=None,
+            candidates=[],
+            match_stage="not_found",
+            ambiguous=False,
+            normalized_query=normalized_display,
         )
 
-    variants = expand_query_variants(text)
-    compact_variants = [v.replace(" ", "") for v in variants]
+    raw_nfc_lower = nfc_normalize(text).lower()
     raw_norm = normalize_text(text)
+    raw_compact = compact_text(text)
+    rr_locality = is_rr_locality_query(text)
+    variants = expand_query_variants(text)
+    alias_targets = [normalize_text(t) for t in resolve_kannada_aliases(text)]
+    if STOP_ALIASES.get(raw_norm):
+        at = normalize_text(STOP_ALIASES[raw_norm])
+        if at not in alias_targets:
+            alias_targets.append(at)
+    for kv in kn_norms:
+        for at in resolve_kannada_aliases(kv):
+            atn = normalize_text(at)
+            if atn not in alias_targets:
+                alias_targets.append(atn)
 
-    # Check translations for exact translation matches among candidates.
     cand_ids = [c.stop_id for c in candidates]
     placeholders = ",".join("?" for _ in cand_ids)
-    exact_trans_ids: set[str] = set()
+    trans_by_stop: dict[str, list[str]] = defaultdict(list)
     for trow in conn.execute(
         f"""
         SELECT record_id, translation_norm
@@ -626,31 +786,119 @@ def resolve_stop_input(
         """,
         cand_ids,
     ):
-        if trow["translation_norm"] == raw_norm or trow["translation_norm"] in variants:
-            exact_trans_ids.add(trow["record_id"])
+        trans_by_stop[trow["record_id"]].append(trow["translation_norm"])
 
-    exact_matches = [
+    def _finish(matched: list[StopRecord], stage: str, *, allow_single_resolve: bool) -> StopResolutionResult:
+        if rr_locality and len(candidates) > 1:
+            return StopResolutionResult(
+                resolved=None,
+                candidates=candidates[:10],
+                match_stage=stage,
+                ambiguous=True,
+                normalized_query=normalized_display,
+            )
+        if allow_single_resolve and len(matched) == 1:
+            return StopResolutionResult(
+                resolved=matched[0],
+                candidates=[],
+                match_stage=stage,
+                ambiguous=False,
+                normalized_query=normalized_display,
+            )
+        return StopResolutionResult(
+            resolved=None,
+            candidates=matched[:10],
+            match_stage=stage,
+            ambiguous=True,
+            normalized_query=normalized_display,
+        )
+
+    # Stage 1: Exact canonical ID / stop_code / stop_name / raw Kannada name / exact GTFS translation
+    exact_canonical = [
         c
         for c in candidates
         if c.stop_id == text
         or (c.stop_code and c.stop_code == text)
-        or normalize_text(c.stop_name) in variants
-        or compact_text(c.stop_name) in compact_variants
-        or (c.kannada_name and normalize_text(c.kannada_name) == raw_norm)
-        or c.stop_id in exact_trans_ids
+        or nfc_normalize(c.stop_name).lower() == raw_nfc_lower
+        or (c.kannada_name and nfc_normalize(c.kannada_name).lower() == raw_nfc_lower)
+        or raw_norm in trans_by_stop.get(c.stop_id, [])
     ]
+    if exact_canonical:
+        return _finish(exact_canonical, "exact_canonical", allow_single_resolve=True)
 
-    if is_rr_locality_query(text) and len(candidates) > 1:
-        return None, candidates[:10]
+    # Stage 2: Unicode/punctuation/word-equivalent normalized English name match (non-Indic or normalized Latin)
+    non_fuzzy_non_sub = [c for c in candidates if c.stop_id not in edit_fuzzy_ids and c.stop_id not in subphrase_ids]
+    normalized_matches = [
+        c
+        for c in non_fuzzy_non_sub
+        if normalize_text(c.stop_name) == raw_norm
+        or compact_text(c.stop_name) == raw_compact
+        or (
+            not contains_kannada(text)
+            and normalize_text(c.stop_name) in [v for v in variants if normalize_text(c.stop_name) == v]
+        )
+    ]
+    if normalized_matches:
+        return _finish(normalized_matches, "normalized_name", allow_single_resolve=True)
 
-    if len(exact_matches) == 1:
-        return exact_matches[0], []
-    if len(exact_matches) > 1:
-        return None, exact_matches[:10]
+    # Stage 3: GTFS Kannada translation / kannada_name match after safe Unicode & postposition normalization
+    # (Skip Stage 3 when an explicit verified multi-stop alias exists for colloquial spellings like "ಯಶವಂತ್ ಪುರ" -> Bus Station)
+    alias_only_override = bool(alias_targets and str(kn_info["normalized"]) not in {normalize_text(c.kannada_name or "") for c in candidates})
+    gtfs_trans_matches = [
+        c
+        for c in candidates
+        if (c.kannada_name and normalize_text(c.kannada_name) in kn_trans_norms)
+        or any(tn in kn_trans_norms for tn in trans_by_stop.get(c.stop_id, []))
+    ]
+    if gtfs_trans_matches and not (alias_only_override and len(alias_targets) > 1):
+        return _finish(gtfs_trans_matches, "gtfs_translation", allow_single_resolve=True)
 
-    if len(candidates) == 1:
-        return candidates[0], []
-    return None, candidates[:10]
+    # Stage 4: Verified Kannada / English / Hindi alias registry (plus ASR noise subphrase alias recovery)
+    alias_matches = [
+        c
+        for c in candidates
+        if normalize_text(c.stop_name) in alias_targets or c.stop_id in subphrase_ids
+    ]
+    if alias_matches:
+        return _finish(alias_matches, "kannada_alias", allow_single_resolve=True)
+
+    # Stage 5: Transliteration exact word/phrase match (never raw fuzzy edit-distance)
+    latin_norms = [normalize_text(indic_to_latin(kv)) for kv in kn_norms if indic_to_latin(kv)]
+    translit_exact = [
+        c
+        for c in candidates
+        if c.stop_id not in edit_fuzzy_ids
+        and (
+            normalize_text(c.stop_name) in latin_norms
+            or compact_text(c.stop_name) in [ln.replace(" ", "") for ln in latin_norms if ln]
+        )
+    ]
+    if translit_exact:
+        return _finish(translit_exact, "transliteration", allow_single_resolve=True)
+
+    non_fuzzy_candidates = [c for c in candidates if c.stop_id not in edit_fuzzy_ids]
+    if non_fuzzy_candidates:
+        return _finish(non_fuzzy_candidates, "transliteration", allow_single_resolve=False)
+
+    # Stage 6: Fuzzy fallback — NEVER silently auto-select, even for a single fuzzy candidate.
+    return StopResolutionResult(
+        resolved=None,
+        candidates=candidates[:10],
+        match_stage="fuzzy_candidate",
+        ambiguous=True,
+        normalized_query=normalized_display,
+    )
+
+
+def resolve_stop_input(
+    conn: Any,
+    query: Optional[str],
+    stop_id: Optional[str],
+    role_label: str,
+) -> tuple[Optional[StopRecord], list[StopRecord]]:
+    """Resolve a stop_id or free-text stop query using shared staged stop-resolution logic."""
+    result = resolve_stop_with_stage(conn, query, stop_id, role_label, raise_on_not_found=True)
+    return result.resolved, ([] if result.resolved else result.candidates[:10])
 
 
 def _current_utc_now() -> datetime:

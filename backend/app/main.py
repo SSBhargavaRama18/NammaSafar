@@ -16,6 +16,7 @@ from app.gtfs_planner import (
     list_locations,
     plan_journey,
     require_db,
+    resolve_stop_with_stage,
     search_stops,
 )
 
@@ -87,6 +88,34 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
                 "stops": [s.to_dict() for s in matches],
                 "mode": "gtfs",
             }
+        finally:
+            conn.close()
+
+    @application.get("/api/stops/resolve")
+    def stops_resolve(
+        q: str = Query(default="", max_length=120),
+        role: str = Query(default="Stop", max_length=32),
+    ):
+        try:
+            conn, _ = require_db(_resolve_db_path(application))
+        except PlannerError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
+        try:
+            if not q.strip():
+                return {
+                    "query": q,
+                    "resolved": None,
+                    "candidates": [],
+                    "match_stage": "not_found",
+                    "ambiguous": False,
+                    "normalized_query": "",
+                    "mode": "gtfs",
+                }
+            res = resolve_stop_with_stage(conn, q, None, role, raise_on_not_found=False)
+            payload = res.to_dict()
+            payload["query"] = q
+            payload["mode"] = "gtfs"
+            return payload
         finally:
             conn.close()
 

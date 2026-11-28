@@ -7,6 +7,8 @@ import {
   RouteOption,
   SpeechRecognitionResultLike,
   SpeechWindow,
+  StopCandidate,
+  StopResolutionResponse,
 } from '../types/transit';
 
 export const ROUTE_LOAD_FALLBACK_ERROR = 'Couldn’t load your route. Please try again.';
@@ -120,6 +122,7 @@ export function formatDateForKannadaSpeech(isoDate?: string | null): string {
 
 function cleanSpokenSegment(value: string) {
   return value
+    .normalize('NFC')
     .trim()
     .replace(/^[.,!?।]+|[.,!?।]+$/g, '')
     .replace(/\s+/g, ' ')
@@ -147,6 +150,36 @@ function stripTrailingHindiIntent(value: string): string {
   return cur;
 }
 
+function stripTrailingKannadaIntent(value: string): string {
+  let cur = cleanSpokenSegment(value);
+  for (;;) {
+    const next = cur
+      .replace(
+        /(?:\s+(?:ಹೋಗ್ತಾ\s+ಇದ್ದೇನೆ|ಹೋಗ್ತಾ\s+ಇದೀನಿ|ಹೋಗಬೇಕಾಗಿದೆ|ಹೋಗಬೇಕಿದೆ|ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಹೋಗ್ತೀನಿ|ಹೋಗುತ್ತೇನೆ|ಹೋಗೋಣ|ಹೋಗಲು|ತಲುಪಬೇಕು|ಬಸ್\s+ಬೇಕಾಗಿದೆ|ಬಸ್\s+ಬೇಕು|ಬಸ್\s+ಯಾವುದು|ಯಾವ\s+ಬಸ್|ಬಸ್\s+ತೋರಿಸಿ|ಬಸ್\s+ಹೇಳಿ|ಬಸ್|ಕಡೆಗೆ|ದಯವಿಟ್ಟು|ಪ್ಲೀಸ್|please))+$/u,
+        '',
+      )
+      .trim();
+    if (next === cur) break;
+    cur = cleanSpokenSegment(next);
+  }
+  return cur;
+}
+
+function stripKannadaDativeEnding(value: string): string {
+  let cleaned = cleanSpokenSegment(value)
+    .replace(/\s+(?:ಗೆ|ಕ್ಕೆ|ಇಗೆ|ವರೆಗೆ|ತನಕ)$/u, '')
+    .replace(/(?:\u200c?(?:ಕ್ಕೆ|ವರೆಗೆ|ತನಕ))$/u, '');
+  // Handle attached consonant + "-ige" forms like "ಮಾರ್ಕೆಟ್ಟಿಗೆ" -> "ಮಾರ್ಕೆಟ್", "ಬೋರ್ಡಿಗೆ" -> "ಬೋರ್ಡ್", "ಫೀಲ್ಡಿಗೆ" -> "ಫೀಲ್ಡ್".
+  if (/(?:ಟ್ಟಿಗೆ|ರ್ಡಿಗೆ|ಲ್ಡಿಗೆ)$/u.test(cleaned)) {
+    cleaned = cleaned.replace(/(?:ಟ್ಟಿಗೆ|ರ್ಡಿಗೆ|ಲ್ಡಿಗೆ)$/u, (match) =>
+      match === 'ಟ್ಟಿಗೆ' ? 'ಟ್' : match === 'ರ್ಡಿಗೆ' ? 'ರ್ಡ್' : 'ಲ್ಡ್',
+    );
+  } else {
+    cleaned = cleaned.replace(/\u200c?ಗೆ$/u, '');
+  }
+  return cleanSpokenSegment(cleaned);
+}
+
 export function extractPlacesFromTranscript(transcript: string): { origin: string; destination: string } | null {
   const cleaned = cleanSpokenSegment(transcript);
   if (!cleaned) return null;
@@ -165,25 +198,21 @@ export function extractPlacesFromTranscript(transcript: string): { origin: strin
   // English / mixed script in spoken order: "(from) X to|towards|till|tak Y"
   const preparedEn = stripLeadingOriginIntent(cleaned);
   const enMatch = preparedEn.match(
-    /^(.+?)\s+(?:to|towards|till|until|tak|तक)\s+(.+?)(?:\s+(?:please|bus route|bus|route|jaana hai|jana hai|जाना है|जाना चाहता हूँ|जाना चाहता हूं|जाना चाहती हूँ|जाना चाहती हूं))?$/iu,
+    /^(.+?)\s+(?:to|towards|till|until|tak|तक|ಟು)\s+(.+?)(?:\s+(?:please|bus route|bus|route|jaana hai|jana hai|जाना है|जाना चाहता हूँ|जाना चाहता हूं|जाना चाहती हूँ|जाना चाहती हूं))?$/iu,
   );
   if (enMatch) {
     const origin = cleanSpokenSegment(stripLeadingOriginIntent(enMatch[1]));
-    const destination = stripTrailingHindiIntent(cleanSpokenSegment(enMatch[2]));
+    const destination = stripKannadaDativeEnding(stripTrailingKannadaIntent(stripTrailingHindiIntent(cleanSpokenSegment(enMatch[2]))));
     if (origin && destination) return { origin, destination };
   }
 
   // Kannada in spoken order: supports attached suffixes ("ಮೆಜೆಸ್ಟಿಕ್ನಿಂದ", "ಸಿಟಿಯಿಂದ", "ಸಿಟಿಗೆ") and spaced forms.
   const knCleaned = cleaned.replace(/^(?:(?:ನಾನು|ನನಗೆ|ನಾವು|ದಯವಿಟ್ಟು)\s+)+/u, '').trim();
-  const knNoVerb = knCleaned
-    .replace(/(?:\s+(?:ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಹೋಗ್ತೀನಿ|ಹೋಗುತ್ತೇನೆ|ಹೋಗೋಣ|ಬಸ್ ಬೇಕು|ಬಸ್ ಯಾವುದು|ಬಸ್|ಕಡೆಗೆ))+$/u, '')
-    .trim();
+  const knNoVerb = stripTrailingKannadaIntent(knCleaned);
   const knMatch = knNoVerb.match(/^(.+?)(?:\u200c?(?:ಯಿಂದ|ನಿಂದ|ದಿಂದ)|\s+(?:ಇಂದ|ನಿಂದ))\s+(.+?)$/u);
   if (knMatch) {
     const origin = cleanSpokenSegment(knMatch[1]);
-    const rawDest = cleanSpokenSegment(knMatch[2])
-      .replace(/\s+(?:ಗೆ|ಕ್ಕೆ|ಇಗೆ|ವರೆಗೆ|ತನಕ)$/u, '')
-      .replace(/(?:\u200c?(?:ಗೆ|ಕ್ಕೆ|ವರೆಗೆ|ತನಕ))$/u, '');
+    const rawDest = stripKannadaDativeEnding(stripTrailingKannadaIntent(knMatch[2]));
     const destination = cleanSpokenSegment(rawDest);
     if (origin && destination) return { origin, destination };
   }
@@ -195,14 +224,9 @@ export function extractSingleDestinationPhrase(transcript: string): string {
   const cleaned = cleanSpokenSegment(transcript)
     .replace(/^(?:i want to go to|take me to|go to|bus to|towards|to)\s+/i, '')
     .replace(/^(?:(?:मुझे|मैं|हमें|कृपया|ನಾನು|ನನಗೆ|ದಯವಿಟ್ಟು)\s+)+/u, '');
-  const withoutHi = stripTrailingHindiIntent(cleaned);
-  const withKnDative = withoutHi
-    .replace(/\s+(?:ಗೆ|ಕ್ಕೆ|ಇಗೆ|ವರೆಗೆ|ತನಕ)$/u, '')
-    .replace(/(?:\u200c?(?:ಕ್ಕೆ|ವರೆಗೆ|ತನಕ))$/u, '');
-  if (/(?:ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಬಸ್)/u.test(transcript)) {
-    return cleanSpokenSegment(withKnDative.replace(/(?:\u200c?ಗೆ)$/u, ''));
-  }
-  return cleanSpokenSegment(withKnDative);
+  const withoutHi = stripTrailingKannadaIntent(stripTrailingHindiIntent(cleaned));
+  const strippedDative = stripKannadaDativeEnding(withoutHi);
+  return cleanSpokenSegment(strippedDative);
 }
 
 export function extractRecoveryStopPhrase(transcript: string): string {
@@ -549,4 +573,75 @@ export function buildRouteChoiceSpeech(route: RouteOption, language: Language, i
     return `${route.label}। ${route.stop_count} स्टॉप और ${route.transfer_count} बदलाव। ${fareSentence}`;
   }
   return `${route.label}. ${route.stop_count} stops and ${route.transfer_count} ${route.transfer_count === 1 ? 'change' : 'changes'}. ${fareSentence}`;
+}
+
+export type EndpointVoiceOutcome =
+  | { status: 'resolved'; stop: StopCandidate; queryUsed: string; matchStage: string }
+  | { status: 'ambiguous'; candidates: StopCandidate[]; queryUsed: string; matchStage: string }
+  | { status: 'unresolved'; queryUsed: string };
+
+/**
+ * Resolve a voice-extracted stop phrase cleanly via the backend staged resolver.
+ * Never auto-selects fuzzy candidates or unresolved phrases.
+ */
+export async function resolveVoiceEndpointWithAlternatives(
+  primaryPhrase: string,
+  role: 'Origin' | 'Destination' | 'Stop',
+  alternatives: SpeechRecognitionResultLike[] | undefined,
+  extractAltPhrase: (altTranscript: string) => string | null,
+  resolver: (query: string, roleLabel: 'Origin' | 'Destination' | 'Stop') => Promise<StopResolutionResponse>,
+): Promise<EndpointVoiceOutcome> {
+  const cleanedPrimary = cleanSpokenSegment(primaryPhrase);
+  if (!cleanedPrimary) {
+    return { status: 'unresolved', queryUsed: '' };
+  }
+
+  const tried = new Set<string>([cleanedPrimary]);
+  const primaryRes = await resolver(cleanedPrimary, role);
+  if (primaryRes.resolved && !primaryRes.ambiguous && primaryRes.match_stage !== 'fuzzy_candidate') {
+    return {
+      status: 'resolved',
+      stop: primaryRes.resolved,
+      queryUsed: cleanedPrimary,
+      matchStage: primaryRes.match_stage,
+    };
+  }
+  if (primaryRes.candidates.length > 0) {
+    return {
+      status: 'ambiguous',
+      candidates: primaryRes.candidates,
+      queryUsed: cleanedPrimary,
+      matchStage: primaryRes.match_stage,
+    };
+  }
+
+  if (alternatives && alternatives.length > 1) {
+    for (let i = 1; i < alternatives.length; i += 1) {
+      const altRaw = (alternatives[i]?.transcript || '').trim();
+      if (!altRaw) continue;
+      const altExtracted = cleanSpokenSegment(extractAltPhrase(altRaw) || '');
+      if (!altExtracted || tried.has(altExtracted)) continue;
+      tried.add(altExtracted);
+
+      const altRes = await resolver(altExtracted, role);
+      if (altRes.resolved && !altRes.ambiguous && altRes.match_stage !== 'fuzzy_candidate') {
+        return {
+          status: 'resolved',
+          stop: altRes.resolved,
+          queryUsed: altExtracted,
+          matchStage: altRes.match_stage,
+        };
+      }
+      if (altRes.candidates.length > 0) {
+        return {
+          status: 'ambiguous',
+          candidates: altRes.candidates,
+          queryUsed: altExtracted,
+          matchStage: altRes.match_stage,
+        };
+      }
+    }
+  }
+
+  return { status: 'unresolved', queryUsed: cleanedPrimary };
 }

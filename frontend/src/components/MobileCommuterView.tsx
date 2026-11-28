@@ -27,11 +27,14 @@ import {
   LANGS,
   Language,
   NearbyAlternative,
+  RouteGeometryResponse,
   RouteOption,
+  SimulationSnapshot,
   StopCandidate,
   VoiceDemoShortcut,
   VoiceState,
 } from '../types/transit';
+import { GeometryLoadStatus, RouteMapPreview } from './RouteJourneyMap';
 import {
   formatApproximateWalk,
   formatDisplayTime,
@@ -95,12 +98,25 @@ interface MobileCommuterViewProps {
   onSelectNearbyAlternative?: (alt: NearbyAlternative) => void;
   selectedRoute: number;
   onSelectRoute: (idx: number) => void;
+  /** Called when rider explicitly clicks a card — selects the route AND opens the expanded map. */
+  onSelectRouteAndOpen: (index: number) => void;
+  /** Registers each card's button element so focus can return to it after the modal closes. */
+  onRegisterCardRef?: (index: number, el: HTMLButtonElement | null) => void;
   recoveryMode: boolean;
   onEnterRecovery: () => void;
   onExitRecovery: () => void;
   onRunRecoveryStop: (stopName?: string) => void;
   activeJourney: boolean;
+  journeyCompleted: boolean;
   stopIndex: number;
+  isAnimating: boolean;
+  routeGeometry: RouteGeometryResponse | null;
+  geometryStatus: GeometryLoadStatus;
+  getSimulationSnapshot: () => SimulationSnapshot;
+  subscribeSimulation: (listener: (snap: SimulationSnapshot) => void) => () => void;
+  onOpenExpandedMap: () => void;
+  expandButtonRef: React.RefObject<HTMLButtonElement>;
+  showMapPreview?: boolean;
   onStartJourney: () => void;
   onAdvanceStop: () => void;
   voiceState: VoiceState;
@@ -165,12 +181,23 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
   onSelectNearbyAlternative,
   selectedRoute,
   onSelectRoute,
+  onSelectRouteAndOpen,
+  onRegisterCardRef,
   recoveryMode,
   onEnterRecovery,
   onExitRecovery,
   onRunRecoveryStop,
   activeJourney,
+  journeyCompleted,
   stopIndex,
+  isAnimating,
+  routeGeometry,
+  geometryStatus,
+  getSimulationSnapshot,
+  subscribeSimulation,
+  onOpenExpandedMap,
+  expandButtonRef,
+  showMapPreview = false,
   onStartJourney,
   onAdvanceStop,
   listening,
@@ -549,7 +576,8 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                       <button
                         key={route.id}
                         type="button"
-                        onClick={() => onSelectRoute(idx)}
+                        ref={(el) => onRegisterCardRef?.(idx, el)}
+                        onClick={() => onSelectRouteAndOpen(idx)}
                         style={{
                           flex: '1 0 155px',
                           borderRadius: 11,
@@ -649,6 +677,36 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                   );
                 })()}
 
+                {showMapPreview && (
+                  <div className="tactile-card" style={{ overflow: 'hidden' }}>
+                    <RouteMapPreview
+                      compact
+                      language={language}
+                      route={activeRoute}
+                      geometry={routeGeometry}
+                      geometryStatus={geometryStatus}
+                      activeJourney={activeJourney}
+                      journeyCompleted={journeyCompleted}
+                      stopIndex={stopIndex}
+                      isAnimating={isAnimating}
+                      getSimulationSnapshot={getSimulationSnapshot}
+                      subscribeSimulation={subscribeSimulation}
+                      onStartJourney={onStartJourney}
+                      onAdvanceStop={onAdvanceStop}
+                      onEnterRecovery={onEnterRecovery}
+                      onRunRecoveryStop={(st) => {
+                        onRunRecoveryStop(st);
+                        onChangeMobileTab('recovery');
+                      }}
+                      isSpeaking={speaking}
+                      onSpeakGuide={onSpeakGuide}
+                      onStopSpeaking={onStopSpeaking}
+                      onOpenExpanded={onOpenExpandedMap}
+                      expandButtonRef={expandButtonRef}
+                    />
+                  </div>
+                )}
+
                 {nearbyAlternatives.length > 0 && (
                   <div className="ambiguity-panel" style={{ borderColor: 'rgba(15,118,110,0.35)', background: '#F0FDFA' }}>
                     <div className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: '#0F766E' }}>
@@ -745,18 +803,25 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                   {/* Walkthrough Controls */}
                   <div style={{ borderTop: '1px solid #E6E2D8', paddingTop: 11 }}>
                     {!activeJourney ? (
-                      <button type="button" className="cta-terracotta" onClick={onStartJourney} style={{ width: '100%', padding: '10px 14px', fontSize: 12.5 }}>
-                        <Play size={14} fill="currentColor" />
-                        <span>Start demo journey</span>
-                      </button>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {journeyCompleted && (
+                          <div style={{ borderRadius: 9, border: '1px solid rgba(15,118,110,0.35)', background: '#F0FDFA', padding: '7px 10px', fontSize: 11.5, color: '#0F766E', fontWeight: 700 }}>
+                            Arrived at {activeRoute.stops[activeRoute.stops.length - 1]} · Stop {activeRoute.stops.length} of {activeRoute.stops.length}
+                          </div>
+                        )}
+                        <button type="button" className="cta-terracotta" onClick={onStartJourney} style={{ width: '100%', padding: '10px 14px', fontSize: 12.5 }}>
+                          <Play size={14} fill="currentColor" />
+                          <span>Start demo journey</span>
+                        </button>
+                      </div>
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#4A5056' }}>
-                          <span>Position: <strong>{activeRoute.stops[stopIndex]}</strong></span>
-                          <span className="font-mono-code">{stopIndex + 1}/{activeRoute.stops.length}</span>
+                          <span>Journey simulation: <strong>{activeRoute.stops[stopIndex]}</strong></span>
+                          <span className="font-mono-code">Stop {stopIndex + 1} of {activeRoute.stops.length}</span>
                         </div>
-                        <button type="button" className="cta-terracotta" onClick={onAdvanceStop} style={{ width: '100%', padding: '10px 14px', fontSize: 12.5 }}>
-                          <span>{stopIndex === activeRoute.stops.length - 2 ? 'Arrive at destination' : 'Simulate next stop'}</span>
+                        <button type="button" className="cta-terracotta" onClick={onAdvanceStop} aria-busy={isAnimating} style={{ width: '100%', padding: '10px 14px', fontSize: 12.5 }}>
+                          <span>Simulate next stop</span>
                           <ChevronRight size={14} />
                         </button>
                       </div>

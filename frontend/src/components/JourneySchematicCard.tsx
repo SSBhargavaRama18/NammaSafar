@@ -24,9 +24,12 @@ import {
   getLanguageConfig,
   Language,
   NearbyAlternative,
+  RouteGeometryResponse,
   RouteOption,
+  SimulationSnapshot,
   StopCandidate,
 } from '../types/transit';
+import { GeometryLoadStatus, RouteMapPreview } from './RouteJourneyMap';
 import {
   formatApproximateWalk,
   formatDisplayTime,
@@ -45,6 +48,10 @@ interface JourneySchematicCardProps {
   routes: RouteOption[];
   selectedRoute: number;
   onSelectRoute: (index: number) => void;
+  /** Called when rider explicitly clicks a card — selects the route AND opens the expanded map. */
+  onSelectRouteAndOpen: (index: number) => void;
+  /** Registers each card's button element so focus can return to it after the modal closes. */
+  onRegisterCardRef?: (index: number, el: HTMLButtonElement | null) => void;
   origin: string;
   destination: string;
   originStopId: string | null;
@@ -63,7 +70,16 @@ interface JourneySchematicCardProps {
   onRunRecoverySearch: (currentStopName?: string) => void;
   onMicForRecovery: () => void;
   activeJourney: boolean;
+  journeyCompleted: boolean;
   stopIndex: number;
+  isAnimating: boolean;
+  routeGeometry: RouteGeometryResponse | null;
+  geometryStatus: GeometryLoadStatus;
+  getSimulationSnapshot: () => SimulationSnapshot;
+  subscribeSimulation: (listener: (snap: SimulationSnapshot) => void) => () => void;
+  onOpenExpandedMap: () => void;
+  expandButtonRef: React.RefObject<HTMLButtonElement>;
+  showMapPreview?: boolean;
   onStartJourney: () => void;
   onAdvanceStop: () => void;
   spokenScript: string;
@@ -83,6 +99,8 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   routes,
   selectedRoute,
   onSelectRoute,
+  onSelectRouteAndOpen,
+  onRegisterCardRef,
   origin,
   destination,
   originStopId,
@@ -100,7 +118,16 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   onRunRecoverySearch,
   onMicForRecovery,
   activeJourney,
+  journeyCompleted,
   stopIndex,
+  isAnimating,
+  routeGeometry,
+  geometryStatus,
+  getSimulationSnapshot,
+  subscribeSimulation,
+  onOpenExpandedMap,
+  expandButtonRef,
+  showMapPreview = true,
   onStartJourney,
   onAdvanceStop,
   spokenScript,
@@ -381,7 +408,8 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
               <button
                 key={route.id}
                 type="button"
-                onClick={() => onSelectRoute(idx)}
+                ref={(el) => onRegisterCardRef?.(idx, el)}
+                onClick={() => onSelectRouteAndOpen(idx)}
                 className={`route-card ${isSelected ? 'selected' : ''} ${isTransfer ? 'transfer' : ''}`}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, width: '100%' }}>
@@ -558,6 +586,31 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Compact Selected-Route Map Preview */}
+      {showMapPreview && (
+        <RouteMapPreview
+          language={language}
+          route={activeRoute}
+          geometry={routeGeometry}
+          geometryStatus={geometryStatus}
+          activeJourney={activeJourney}
+          journeyCompleted={journeyCompleted}
+          stopIndex={stopIndex}
+          isAnimating={isAnimating}
+          getSimulationSnapshot={getSimulationSnapshot}
+          subscribeSimulation={subscribeSimulation}
+          onStartJourney={onStartJourney}
+          onAdvanceStop={onAdvanceStop}
+          onEnterRecovery={onEnterRecovery}
+          onRunRecoveryStop={onRunRecoverySearch}
+          isSpeaking={isSpeaking}
+          onSpeakGuide={onSpeakGuide}
+          onStopSpeaking={onStopSpeaking}
+          onOpenExpanded={onOpenExpandedMap}
+          expandButtonRef={expandButtonRef}
+        />
+      )}
 
       {/* Vertical Transit Spine & Interactive Walkthrough */}
       <div style={{ padding: '18px 20px' }}>
@@ -745,7 +798,9 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                           <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
                             {legStops.map((stop, idx) => {
                               const globalIdx = segStartGlobalIdx + idx;
-                              const isCurrentPos = activeJourney && globalIdx === stopIndex;
+                              const isCurrentPos =
+                                (activeJourney || journeyCompleted || isAnimating) &&
+                                globalIdx === stopIndex;
                               const knStop = legStopsKn[idx];
                               const canQuickRecover = idx > 0 && idx < legStops.length - 1;
                               return (
@@ -848,22 +903,59 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
         {/* Demo Stop Walkthrough Controls (Preserved Existing Feature) */}
         <div style={{ marginTop: 18, borderTop: '1px solid #E6E2D8', paddingTop: 16 }}>
           {!activeJourney ? (
-            <button
-              type="button"
-              className="cta-terracotta start-button"
-              onClick={onStartJourney}
-              style={{ width: '100%', padding: '12px 16px', fontSize: 13.5 }}
-            >
-              <Play size={15} fill="currentColor" />
-              <span>Start demo journey</span>
-            </button>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {journeyCompleted && (
+                <div
+                  style={{
+                    borderRadius: 12,
+                    border: '1px solid rgba(15,118,110,0.35)',
+                    background: '#F0FDFA',
+                    padding: '10px 13px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    fontSize: 12.5,
+                    color: '#0F766E',
+                    fontWeight: 700,
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <CheckCircle2 size={15} />
+                    <span>
+                      Arrived at {activeRoute.stops[activeRoute.stops.length - 1]} · Journey simulation complete
+                    </span>
+                  </span>
+                  <span className="font-mono-code" style={{ fontSize: 11 }}>
+                    Stop {activeRoute.stops.length} of {activeRoute.stops.length}
+                  </span>
+                </div>
+              )}
+              <button
+                type="button"
+                className="cta-terracotta start-button"
+                onClick={onStartJourney}
+                style={{ width: '100%', padding: '12px 16px', fontSize: 13.5 }}
+              >
+                <Play size={15} fill="currentColor" />
+                <span>Start demo journey</span>
+              </button>
+            </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, borderRadius: 12, border: '1px solid #E6E2D8', background: '#FAF8F4', padding: 13 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: '#4A5056' }}>
-                <span>Simulated stop walkthrough (not live GPS)</span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 6, fontSize: 11.5, color: '#4A5056' }}>
+                <span>Journey simulation · Simulated stop walkthrough (not live GPS)</span>
                 <strong className="font-mono-code" style={{ color: '#111315' }}>
-                  {stopIndex + 1} / {activeRoute.stops.length} stops
+                  Stop {stopIndex + 1} of {activeRoute.stops.length}
                 </strong>
+              </div>
+              <div style={{ fontSize: 12, color: '#4A5056' }}>
+                Current stop: <strong style={{ color: '#111315' }}>{activeRoute.stops[stopIndex]}</strong>
+                {stopIndex + 1 < activeRoute.stops.length && (
+                  <>
+                    {' · '}Next stop: <strong style={{ color: '#111315' }}>{activeRoute.stops[stopIndex + 1]}</strong>
+                  </>
+                )}
               </div>
               <div style={{ height: 6, borderRadius: 99, background: '#E6E2D8', overflow: 'hidden' }}>
                 <div
@@ -881,11 +973,10 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                   type="button"
                   className="cta-terracotta start-button"
                   onClick={onAdvanceStop}
+                  aria-busy={isAnimating}
                   style={{ flex: '1 1 180px', padding: '10px 14px', fontSize: 12.5 }}
                 >
-                  <span>
-                    {stopIndex === activeRoute.stops.length - 2 ? 'Arrive at destination' : 'Simulate next stop'}
-                  </span>
+                  <span>Simulate next stop</span>
                   <ArrowRight size={14} />
                 </button>
                 <button

@@ -51,11 +51,16 @@ export type RouteSegment = {
   route_long_name?: string | null;
   headsign?: string | null;
   direction_id?: string | null;
+  trip_id?: string | null;
+  board_seq?: number | null;
+  alight_seq?: number | null;
   boarding_stop?: SegmentEndpoint;
   alighting_stop?: SegmentEndpoint;
   stops: string[];
   stops_kn?: string[];
   stop_ids?: string[];
+  stop_sequences?: number[];
+  stop_coordinates?: Array<[number | null, number | null]>;
   intermediate_stops?: string[];
   stop_count?: number;
   sample_departure_time?: string | null;
@@ -67,6 +72,50 @@ export type RouteSegment = {
   departures_from_time?: number;
   depart_after_time?: string | null;
   trip_frequency_label?: string | null;
+};
+
+export type GeometryStopPoint = {
+  stop_index: number;
+  stop_id: string;
+  stop_sequence: number;
+  stop_name: string;
+  kannada_name?: string | null;
+  stop_code?: string | null;
+  lat: number | null;
+  lon: number | null;
+  distance_along_leg_m: number;
+};
+
+export type RouteGeometryLeg = {
+  leg_index: number;
+  trip_id?: string | null;
+  shape_id?: string | null;
+  geometry_source: 'shape_dist_traveled' | 'shape_order_matched' | 'stop_fallback';
+  is_approximate: boolean;
+  total_distance_m: number;
+  coordinates: Array<[number, number]>;
+  cum_distances_m: number[];
+  stops: GeometryStopPoint[];
+};
+
+export type RouteGeometryResponse = {
+  route_id?: string | null;
+  shapes_table_present?: boolean;
+  shape_available: boolean;
+  has_approximate_leg: boolean;
+  bounds: [[number, number], [number, number]] | null;
+  legs: RouteGeometryLeg[];
+};
+
+export type SimulationSnapshot = {
+  activeJourney: boolean;
+  journeyCompleted: boolean;
+  stopIndex: number;
+  isAnimating: boolean;
+  fromStopIndex: number;
+  toStopIndex: number;
+  progress: number;
+  isWalking: boolean;
 };
 
 export type TransferDetails = {
@@ -209,6 +258,7 @@ export type HealthResponse = {
   mode: string;
   gtfs_ready: boolean;
   fare_ready?: boolean;
+  shape_ready?: boolean;
   agency?: string;
   agency_timezone?: string;
   counts?: {
@@ -218,6 +268,8 @@ export type HealthResponse = {
     trips: number;
     patterns?: number;
     stop_times?: number;
+    shapes?: number;
+    shape_points?: number;
     fare_attributes?: number;
     fare_rules?: number;
   };

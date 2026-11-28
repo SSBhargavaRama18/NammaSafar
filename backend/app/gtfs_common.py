@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from decimal import Decimal, ROUND_HALF_UP
@@ -617,6 +618,17 @@ def format_inr(paise: int) -> str:
     if paise % 100 == 0:
         return f"₹{paise // 100}"
     return f"₹{paise_to_rupees_decimal(paise):.2f}"
+
+
+def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute great-circle distance in meters between two WGS84 coordinates."""
+    radius = 6371000.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * radius * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
 def open_sqlite(db_path: Path, read_only: bool = True) -> sqlite3.Connection:

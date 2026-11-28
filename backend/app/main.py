@@ -10,6 +10,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.gtfs_common import DEFAULT_DB_PATH
+from app.gtfs_geometry import compute_itinerary_geometry
 from app.gtfs_planner import (
     PlannerError,
     get_gtfs_health,
@@ -43,6 +44,20 @@ class RecoveryRequest(BaseModel):
 class KannadaTtsRequest(BaseModel):
     text: str = Field(min_length=1, max_length=1200)
     voice: str = Field(default="kn-IN-SapnaNeural", max_length=64)
+
+
+class GeometryLegRequest(BaseModel):
+    trip_id: Optional[str] = Field(default=None, max_length=120)
+    route_id: Optional[str] = Field(default=None, max_length=120)
+    board_seq: Optional[int] = Field(default=None, ge=0)
+    alight_seq: Optional[int] = Field(default=None, ge=0)
+    stop_ids: list[str] = Field(default_factory=list, max_length=350)
+    stop_sequences: list[int] = Field(default_factory=list, max_length=350)
+
+
+class RouteGeometryRequest(BaseModel):
+    route_id: Optional[str] = Field(default=None, max_length=240)
+    legs: list[GeometryLegRequest] = Field(min_length=1, max_length=5)
 
 
 def _resolve_db_path(app_instance: FastAPI) -> Path:
@@ -144,6 +159,23 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             result["current_stop"] = result["origin"]
             result["current_stop_detail"] = result["origin_stop"]
             return result
+        except PlannerError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
+        finally:
+            conn.close()
+
+    @application.post("/api/route-geometry")
+    def route_geometry(request: RouteGeometryRequest):
+        try:
+            conn, _ = require_db(_resolve_db_path(application))
+        except PlannerError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
+        try:
+            return compute_itinerary_geometry(
+                conn,
+                legs=[leg.model_dump() for leg in request.legs],
+                route_id=request.route_id,
+            )
         except PlannerError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
         finally:

@@ -22,6 +22,7 @@ from app.gtfs_common import (
     format_inr,
     format_iso_date,
     format_seconds_hhmm,
+    haversine_meters,
     indic_to_latin,
     is_rr_locality_query,
     normalize_text,
@@ -167,11 +168,20 @@ def get_gtfs_health(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
                 fare_rule_count = int(conn.execute("SELECT COUNT(*) FROM fare_rules").fetchone()[0])
             fare_ready = fare_attr_count > 0 and fare_rule_count > 0
 
+        shape_count = int(meta.get("shape_count", 0))
+        shape_point_count = int(meta.get("shape_point_count", 0))
+        if "shapes" in tables and shape_point_count == 0:
+            shape_point_count = int(conn.execute("SELECT COUNT(*) FROM shapes").fetchone()[0])
+            if shape_point_count > 0 and shape_count == 0:
+                shape_count = int(conn.execute("SELECT COUNT(DISTINCT shape_id) FROM shapes").fetchone()[0])
+        shape_ready = "shapes" in tables and shape_point_count > 0
+
         return {
             "status": "ok",
             "mode": "gtfs",
             "gtfs_ready": True,
             "fare_ready": fare_ready,
+            "shape_ready": shape_ready,
             "agency": agencies[0]["agency_name"] if agencies else "BMTC",
             "agency_timezone": meta.get("agency_timezone", DEFAULT_TIMEZONE),
             "counts": {
@@ -181,6 +191,8 @@ def get_gtfs_health(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
                 "trips": int(meta.get("trip_count", 0)),
                 "patterns": int(meta.get("pattern_count", 0)),
                 "stop_times": int(meta.get("stop_time_count", 0)),
+                "shapes": shape_count,
+                "shape_points": shape_point_count,
                 "fare_attributes": fare_attr_count,
                 "fare_rules": fare_rule_count,
             },
@@ -299,14 +311,7 @@ def _distinctive_tokens(norm_text: str) -> list[str]:
     return [tok for tok in collapsed if tok and tok not in _GENERIC_AREA_TOKENS]
 
 
-def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    radius = 6371000.0
-    p1 = math.radians(lat1)
-    p2 = math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2.0 * radius * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+_haversine_meters = haversine_meters
 
 
 def _fuzzy_match_distinctive_stop_norms(
@@ -2030,6 +2035,10 @@ def _build_segment_payload(
     departures_from_time: Optional[int] = None,
     depart_after_str: Optional[str] = None,
     iso_date: Optional[str] = None,
+    trip_id: Optional[str] = None,
+    board_seq: Optional[int] = None,
+    alight_seq: Optional[int] = None,
+    stop_sequences: Optional[list[int]] = None,
 ) -> dict[str, Any]:
     stop_names = [stop_info[sid]["stop_name"] for sid in leg_stop_ids]
     boarding = stop_info[leg_stop_ids[0]]
@@ -2051,11 +2060,16 @@ def _build_segment_payload(
         "route_long_name": route_long_name or None,
         "headsign": headsign or None,
         "direction_id": direction_id or None,
+        "trip_id": trip_id,
+        "board_seq": board_seq,
+        "alight_seq": alight_seq,
         "boarding_stop": boarding,
         "alighting_stop": alighting,
         "stops": stop_names,
         "stops_kn": [stop_info[sid]["kannada_name"] or stop_info[sid]["stop_name"] for sid in leg_stop_ids],
         "stop_ids": leg_stop_ids,
+        "stop_sequences": stop_sequences if stop_sequences is not None else [],
+        "stop_coordinates": [[stop_info[sid]["stop_lat"], stop_info[sid]["stop_lon"]] for sid in leg_stop_ids],
         "intermediate_stops": stop_names[1:-1],
         "stop_count": len(leg_stop_ids) - 1,
         "sample_departure_time": sample_dep_time,
@@ -2160,6 +2174,7 @@ def _find_direct_routes(
         sig = (bus_number, direction_id, headsign, tuple(leg_stop_ids))
 
         existing = deduped.get(sig)
+        stop_seqs = [entry[0] for entry in seq[oi : di + 1]]
         if existing is None:
             deduped[sig] = {
                 "route_id": r["route_id"],
@@ -2168,6 +2183,10 @@ def _find_direct_routes(
                 "route_desc": r["route_desc"] or "",
                 "direction_id": direction_id,
                 "headsign": headsign,
+                "trip_id": best_trip[0],
+                "board_seq": b_seq,
+                "alight_seq": a_seq,
+                "stop_sequences": stop_seqs,
                 "leg_stop_ids": leg_stop_ids,
                 "stop_count": len(leg_stop_ids) - 1,
                 "sample_dep_sec": best_trip[1],
@@ -2184,6 +2203,10 @@ def _find_direct_routes(
                 existing["route_id"] = r["route_id"]
                 existing["route_long_name"] = r["route_long_name"] or ""
                 existing["route_desc"] = r["route_desc"] or ""
+                existing["trip_id"] = best_trip[0]
+                existing["board_seq"] = b_seq
+                existing["alight_seq"] = a_seq
+                existing["stop_sequences"] = stop_seqs
                 existing["sample_dep_sec"] = best_trip[1]
                 existing["sample_dep_time"] = best_trip[2]
                 existing["sample_arr_sec"] = best_trip[3]
@@ -2227,6 +2250,10 @@ def _find_direct_routes(
             departures_from_time=item["departures_from_time"],
             depart_after_str=depart_after_str,
             iso_date=iso_date,
+            trip_id=item["trip_id"],
+            board_seq=item["board_seq"],
+            alight_seq=item["alight_seq"],
+            stop_sequences=item["stop_sequences"],
         )
         leg_fare = _match_leg_fare(
             conn=conn,
@@ -2361,6 +2388,7 @@ def _find_transfer_routes(
                     "alight_seq": seq[ai][0],
                     "stops": hops,
                     "stop_ids": [entry[1] for entry in seq[oi : ai + 1]],
+                    "stop_sequences": [entry[0] for entry in seq[oi : ai + 1]],
                 }
             )
 
@@ -2398,6 +2426,7 @@ def _find_transfer_routes(
                     "alight_seq": seq[di][0],
                     "stops": hops,
                     "stop_ids": [entry[1] for entry in seq[bi : di + 1]],
+                    "stop_sequences": [entry[0] for entry in seq[bi : di + 1]],
                 }
             )
 
@@ -2709,6 +2738,10 @@ def _find_transfer_routes(
             departures_from_time=v["l1_from_time"],
             depart_after_str=depart_after_str,
             iso_date=iso_date,
+            trip_id=t1[0],
+            board_seq=l1["board_seq"],
+            alight_seq=l1["alight_seq"],
+            stop_sequences=l1["stop_sequences"],
         )
         seg2 = _build_segment_payload(
             route_id=l2["route_id"],
@@ -2726,6 +2759,10 @@ def _find_transfer_routes(
             departures_from_time=v["l2_from_time"],
             depart_after_str=depart_after_str,
             iso_date=iso_date,
+            trip_id=t2[0],
+            board_seq=l2["board_seq"],
+            alight_seq=l2["alight_seq"],
+            stop_sequences=l2["stop_sequences"],
         )
 
         leg1_fare = _match_leg_fare(
@@ -2891,6 +2928,7 @@ def _find_two_transfer_routes(
                     "alight_seq": seq[ai][0],
                     "stops": hops,
                     "stop_ids": [entry[1] for entry in seq[oi : ai + 1]],
+                    "stop_sequences": [entry[0] for entry in seq[oi : ai + 1]],
                 }
             )
 
@@ -2925,6 +2963,7 @@ def _find_two_transfer_routes(
                     "alight_seq": seq[di][0],
                     "stops": hops,
                     "stop_ids": [entry[1] for entry in seq[bi : di + 1]],
+                    "stop_sequences": [entry[0] for entry in seq[bi : di + 1]],
                 }
             )
 
@@ -3082,6 +3121,7 @@ def _find_two_transfer_routes(
                 "alight_seq": seq[ai][0],
                 "stops": hops2,
                 "stop_ids": [entry[1] for entry in seq[bi : ai + 1]],
+                "stop_sequences": [entry[0] for entry in seq[bi : ai + 1]],
             }
             for arr1_sid, min_wait1 in board2_links[b2_sid]:
                 l1_opts = leg1_by_arr.get(arr1_sid, [])[:3]
@@ -3313,6 +3353,10 @@ def _find_two_transfer_routes(
                     departures_from_time=from_cnt,
                     depart_after_str=depart_after_str,
                     iso_date=iso_date,
+                    trip_id=trip[0],
+                    board_seq=leg["board_seq"],
+                    alight_seq=leg["alight_seq"],
+                    stop_sequences=leg["stop_sequences"],
                 )
             )
             leg_fares.append(

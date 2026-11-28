@@ -21,6 +21,7 @@ import {
 import { AcousticCommandDeck } from './components/AcousticCommandDeck';
 import { JourneySchematicCard } from './components/JourneySchematicCard';
 import { MobileCommuterView, MobileTab } from './components/MobileCommuterView';
+import { ExpandedRouteMapModal, GeometryLoadStatus } from './components/RouteJourneyMap';
 import {
   analyzeHindiConfusableSpeech,
   buildRouteChoiceSpeech,
@@ -39,6 +40,7 @@ import {
 import {
   fetchHealth,
   fetchPlanOrRecover,
+  fetchRouteGeometry,
   searchStopsApi,
   synthesizeKannadaTtsBlob,
 } from './services/transitApi';
@@ -49,7 +51,9 @@ import {
   Language,
   NearbyAlternative,
   PlanResponse,
+  RouteGeometryResponse,
   RouteOption,
+  SimulationSnapshot,
   SpeechRecognitionResultLike,
   StopCandidate,
   VoiceDemoShortcut,
@@ -61,6 +65,7 @@ import {
   getBengaluruTodayIso,
   getErrorMessage,
 } from './utils/routeAdapter';
+import { isStepWalkingTransition } from './utils/journeySimulation';
 
 // Preserve exported helpers from App.tsx for automated regression scripts.
 export {
@@ -105,8 +110,26 @@ export default function App() {
   const [lastPlanResult, setLastPlanResult] = useState<PlanResponse | null>(null);
   const [selectedRoute, setSelectedRoute] = useState(0);
   const [activeJourney, setActiveJourney] = useState(false);
+  const [journeyCompleted, setJourneyCompleted] = useState(false);
   const [stopIndex, setStopIndex] = useState(0);
+  const [isAnimating, setIsAnimating] = useState(false);
   const [recoveryMode, setRecoveryMode] = useState(false);
+
+  // Selected-route geometry & expanded map view state
+  const [routeGeometry, setRouteGeometry] = useState<RouteGeometryResponse | null>(null);
+  const [geometryStatus, setGeometryStatus] = useState<GeometryLoadStatus>('idle');
+  const [mapExpanded, setMapExpanded] = useState(false);
+  const desktopExpandBtnRef = useRef<HTMLButtonElement>(null);
+  const mobileExpandBtnRef = useRef<HTMLButtonElement>(null);
+  // Per-card focus refs — keyed by route-card index so Escape can return focus to the clicked card
+  const cardFocusRefsRef = useRef<Map<number, HTMLButtonElement | null>>(new Map());
+  // Which element the expanded modal should return focus to on close
+  const modalReturnFocusRef = useRef<HTMLButtonElement | null>(null);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false,
+  );
 
   // Voice & TTS state
   const [listening, setListening] = useState(false);
@@ -152,14 +175,117 @@ export default function App() {
   const ttsSeqRef = useRef(0);
   const speechTimerRef = useRef<number | null>(null);
 
+  const geometryAbortRef = useRef<AbortController | null>(null);
+  const geometrySeqRef = useRef(0);
+
+  const activeRouteRef = useRef<RouteOption | undefined>(undefined);
+  const activeJourneyRef = useRef(false);
+  const journeyCompletedRef = useRef(false);
+  const stopIndexRef = useRef(0);
+  const languageRef = useRef<Language>('en-IN');
+  const voiceEnabledRef = useRef(true);
+  const speechRateRef = useRef(0.94);
+  const animStateRef = useRef<{
+    active: boolean;
+    fromStopIndex: number;
+    toStopIndex: number;
+    startTimeMs: number;
+    durationMs: number;
+    isWalking: boolean;
+  } | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const simSubscribersRef = useRef<Set<(snap: SimulationSnapshot) => void>>(new Set());
+
   const currentLanguage = useMemo(() => getLanguageConfig(language), [language]);
   const activeRoute = routes[selectedRoute];
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
 
   useEffect(() => {
     originStateRef.current = { text: origin, stopId: originStopId };
     destStateRef.current = { text: destination, stopId: destinationStopId };
     recoveryModeRef.current = recoveryMode;
   }, [origin, originStopId, destination, destinationStopId, recoveryMode]);
+
+  useEffect(() => {
+    activeRouteRef.current = activeRoute;
+    activeJourneyRef.current = activeJourney;
+    journeyCompletedRef.current = journeyCompleted;
+    stopIndexRef.current = stopIndex;
+    languageRef.current = language;
+    voiceEnabledRef.current = voiceEnabled;
+    speechRateRef.current = speechRate;
+  }, [activeRoute, activeJourney, journeyCompleted, stopIndex, language, voiceEnabled, speechRate]);
+
+  function getSimulationSnapshot(): SimulationSnapshot {
+    const anim = animStateRef.current;
+    if (anim && anim.active) {
+      const raw =
+        anim.durationMs > 0
+          ? Math.min(1, Math.max(0, (performance.now() - anim.startTimeMs) / anim.durationMs))
+          : 1;
+      const eased = raw < 0.5 ? 2 * raw * raw : 1 - Math.pow(-2 * raw + 2, 2) / 2;
+      return {
+        activeJourney: activeJourneyRef.current,
+        journeyCompleted: journeyCompletedRef.current,
+        stopIndex: stopIndexRef.current,
+        isAnimating: true,
+        fromStopIndex: anim.fromStopIndex,
+        toStopIndex: anim.toStopIndex,
+        progress: eased,
+        isWalking: anim.isWalking,
+      };
+    }
+    return {
+      activeJourney: activeJourneyRef.current,
+      journeyCompleted: journeyCompletedRef.current,
+      stopIndex: stopIndexRef.current,
+      isAnimating: false,
+      fromStopIndex: stopIndexRef.current,
+      toStopIndex: stopIndexRef.current,
+      progress: 0,
+      isWalking: false,
+    };
+  }
+
+  function emitSimulationSnapshot() {
+    const snap = getSimulationSnapshot();
+    simSubscribersRef.current.forEach((cb) => {
+      cb(snap);
+    });
+  }
+
+  function subscribeSimulation(listener: (snap: SimulationSnapshot) => void): () => void {
+    simSubscribersRef.current.add(listener);
+    return () => {
+      simSubscribersRef.current.delete(listener);
+    };
+  }
+
+  function cancelSimulationAnimation(resetPosition = false) {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    animStateRef.current = null;
+    setIsAnimating(false);
+    if (resetPosition) {
+      activeJourneyRef.current = false;
+      journeyCompletedRef.current = false;
+      stopIndexRef.current = 0;
+      setActiveJourney(false);
+      setJourneyCompleted(false);
+      setStopIndex(0);
+    }
+    emitSimulationSnapshot();
+  }
 
   function handleServiceDateChange(nextDate: string) {
     setServiceDate(nextDate);
@@ -424,6 +550,11 @@ export default function App() {
       }
       originAbortRef.current?.abort();
       destAbortRef.current?.abort();
+      geometryAbortRef.current?.abort();
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -487,6 +618,41 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [destination, destFocused, destinationStopId]);
 
+  useEffect(() => {
+    geometryAbortRef.current?.abort();
+    geometryAbortRef.current = null;
+    const reqSeq = ++geometrySeqRef.current;
+
+    if (!activeRoute) {
+      setRouteGeometry(null);
+      setGeometryStatus('idle');
+      setMapExpanded(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    geometryAbortRef.current = controller;
+    setRouteGeometry(null);
+    setGeometryStatus('loading');
+
+    void fetchRouteGeometry(activeRoute, controller.signal)
+      .then((geo) => {
+        if (controller.signal.aborted || reqSeq !== geometrySeqRef.current) return;
+        setRouteGeometry(geo);
+        setGeometryStatus('ready');
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || reqSeq !== geometrySeqRef.current) return;
+        if ((err as { name?: string })?.name === 'AbortError') return;
+        setRouteGeometry(null);
+        setGeometryStatus('error');
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeRoute]);
+
   function getActiveSummaryText(result = lastPlanResult, routeIdx = selectedRoute, isRec = recoveryMode): string {
     if (result && result.routes.length > 0) {
       return buildRouteSummarySpeech(result, language, isRec, routeIdx);
@@ -517,6 +683,10 @@ export default function App() {
     setAmbiguousOrigin([]);
     setAmbiguousDest([]);
     setNearbyAlternatives([]);
+    cancelSimulationAnimation(true);
+    geometryAbortRef.current?.abort();
+    setRouteGeometry(null);
+    setGeometryStatus('idle');
     setLoading(true);
 
     try {
@@ -566,8 +736,8 @@ export default function App() {
       setRoutes(result.routes);
       setNearbyAlternatives(result.nearby_alternatives || []);
       setSelectedRoute(0);
-      setStopIndex(0);
-      setActiveJourney(false);
+      cancelSimulationAnimation(true);
+      setMapExpanded(false);
       setRecoveryMode(isRecovery);
       setMobileTab('pass');
       setScheduleNote(result.schedule_note || '');
@@ -581,6 +751,8 @@ export default function App() {
       const msg = getErrorMessage(err);
       setRoutes([]);
       setLastPlanResult(null);
+      cancelSimulationAnimation(true);
+      setMapExpanded(false);
       if (err instanceof PlannerApiError) {
         if (err.nearbyAlternatives && err.nearbyAlternatives.length > 0) {
           setNearbyAlternatives(err.nearbyAlternatives);
@@ -1034,54 +1206,134 @@ export default function App() {
 
   function startJourney() {
     if (!activeRoute || activeRoute.stops.length < 2) return;
+    cancelSimulationAnimation(false);
+    activeJourneyRef.current = true;
+    journeyCompletedRef.current = false;
+    stopIndexRef.current = 0;
     setActiveJourney(true);
+    setJourneyCompleted(false);
     setStopIndex(0);
     setStatus('Simulated journey in progress');
+    emitSimulationSnapshot();
     const firstLeg = activeRoute.segments[0];
     const bus = firstLeg?.route_short_name || firstLeg?.line_name || '';
-    const startKn = cleanKannadaStopForSpeech(activeRoute.stops_kn?.[0], origin);
-    const nextKn = cleanKannadaStopForSpeech(activeRoute.stops_kn?.[1], activeRoute.stops[1]);
+    const startName = activeRoute.stops[0] || origin;
+    const nextName = activeRoute.stops[1];
+    const startKn = cleanKannadaStopForSpeech(activeRoute.stops_kn?.[0], startName);
+    const nextKn = cleanKannadaStopForSpeech(activeRoute.stops_kn?.[1], nextName);
     const busKn = formatBusNumberForKannadaSpeech(bus);
     const message =
       language === 'hi-IN'
-        ? `आपकी सिम्युलेटेड यात्रा ${origin} से बस ${bus} में शुरू होती है। अगला स्टॉप ${activeRoute.stops[1]} है।`
+        ? `आपकी सिम्युलेटेड यात्रा ${startName} से बस ${bus} में शुरू होती है। अगला स्टॉप ${nextName} है।`
         : language === 'kn-IN'
           ? `ಪ್ರಯಾಣ ${startKn} ನಿಂದ ಬಸ್ ${busKn} ನಲ್ಲಿ ಶುರುವಾಗುತ್ತದೆ. ಮುಂದಿನ ನಿಲ್ದಾಣ ${nextKn}.`
-          : `Simulated journey starting at ${origin} on bus ${bus}. Next stop is ${activeRoute.stops[1]}.`;
+          : `Simulated journey starting at ${startName} on bus ${bus}. Next stop is ${nextName}.`;
     speak(message, language, voiceEnabled);
   }
 
-  function advanceStop() {
-    if (!activeRoute) return;
-    const next = Math.min(stopIndex + 1, activeRoute.stops.length - 1);
-    setStopIndex(next);
-    if (next === activeRoute.stops.length - 1) {
+  function announceArrivalAtStop(route: RouteOption, nextIdx: number) {
+    const lang = languageRef.current;
+    const vEnabled = voiceEnabledRef.current;
+    const lastIdx = route.stops.length - 1;
+    const destName = route.stops[lastIdx] || destStateRef.current.text;
+    if (nextIdx >= lastIdx) {
+      activeJourneyRef.current = false;
+      journeyCompletedRef.current = true;
       setActiveJourney(false);
+      setJourneyCompleted(true);
       setStatus('Simulated arrival at destination');
-      const destKn = cleanKannadaStopForSpeech(activeRoute.stops_kn?.[next], destination);
+      const destKn = cleanKannadaStopForSpeech(route.stops_kn?.[lastIdx], destName);
       const message =
-        language === 'hi-IN'
-          ? `आप ${destination} पहुँच गए हैं। आपकी यात्रा शुभ हो।`
-          : language === 'kn-IN'
+        lang === 'hi-IN'
+          ? `आप ${destName} पहुँच गए हैं। आपकी यात्रा शुभ हो।`
+          : lang === 'kn-IN'
             ? `ನೀವು ${destKn} ತಲುಪಿದ್ದೀರಿ. ನಿಮ್ಮ ಪ್ರಯಾಣ ಸುಖಕರವಾಗಿರಲಿ.`
-            : `You have reached ${destination}. Have a safe journey.`;
-      speak(message, language, voiceEnabled);
-    } else {
-      const currKn = cleanKannadaStopForSpeech(activeRoute.stops_kn?.[next], activeRoute.stops[next]);
-      const nextKn = cleanKannadaStopForSpeech(activeRoute.stops_kn?.[next + 1], activeRoute.stops[next + 1]);
-      const message =
-        language === 'hi-IN'
-          ? `अगला स्टॉप ${activeRoute.stops[next + 1]} है। आप अभी ${activeRoute.stops[next]} पर हैं।`
-          : language === 'kn-IN'
-            ? `ನೀವು ಈಗ ${currKn} ನಲ್ಲಿ ಇದ್ದೀರಿ. ಮುಂದಿನ ನಿಲ್ದಾಣ ${nextKn}.`
-            : `Next stop: ${activeRoute.stops[next + 1]}. Simulated position: ${activeRoute.stops[next]}.`;
-      speak(message, language, voiceEnabled);
+            : `You have reached ${destName}. Have a safe journey.`;
+      speak(message, lang, vEnabled, speechRateRef.current);
+      return;
     }
+
+    const currName = route.stops[nextIdx];
+    const nextName = route.stops[nextIdx + 1];
+    const currKn = cleanKannadaStopForSpeech(route.stops_kn?.[nextIdx], currName);
+    const nextKn = cleanKannadaStopForSpeech(route.stops_kn?.[nextIdx + 1], nextName);
+    const message =
+      lang === 'hi-IN'
+        ? `अगला स्टॉप ${nextName} है। आप अभी ${currName} पर हैं।`
+        : lang === 'kn-IN'
+          ? `ನೀವು ಈಗ ${currKn} ನಲ್ಲಿ ಇದ್ದೀರಿ. ಮುಂದಿನ ನಿಲ್ದಾಣ ${nextKn}.`
+          : `Next stop: ${nextName}. Simulated position: ${currName}.`;
+    speak(message, lang, vEnabled, speechRateRef.current);
+  }
+
+  function advanceStop() {
+    const route = activeRouteRef.current;
+    if (!route || !activeJourneyRef.current) return;
+    if (animStateRef.current?.active) return;
+
+    const current = stopIndexRef.current;
+    const next = current + 1;
+    if (next >= route.stops.length) return;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+
+    if (prefersReducedMotion) {
+      stopIndexRef.current = next;
+      setStopIndex(next);
+      emitSimulationSnapshot();
+      announceArrivalAtStop(route, next);
+      return;
+    }
+
+    const isWalking = isStepWalkingTransition(route, current);
+    const durationMs = isWalking ? 650 : 900;
+    const startTimeMs = performance.now();
+
+    animStateRef.current = {
+      active: true,
+      fromStopIndex: current,
+      toStopIndex: next,
+      startTimeMs,
+      durationMs,
+      isWalking,
+    };
+    setIsAnimating(true);
+    emitSimulationSnapshot();
+
+    const stepFrame = (now: number) => {
+      const anim = animStateRef.current;
+      if (!anim || !anim.active || activeRouteRef.current?.id !== route.id) {
+        rafIdRef.current = null;
+        return;
+      }
+      const raw = (now - anim.startTimeMs) / anim.durationMs;
+      if (raw < 1) {
+        emitSimulationSnapshot();
+        rafIdRef.current = window.requestAnimationFrame(stepFrame);
+        return;
+      }
+
+      animStateRef.current = null;
+      rafIdRef.current = null;
+      stopIndexRef.current = anim.toStopIndex;
+      setIsAnimating(false);
+      setStopIndex(anim.toStopIndex);
+      emitSimulationSnapshot();
+      announceArrivalAtStop(route, anim.toStopIndex);
+    };
+
+    rafIdRef.current = window.requestAnimationFrame(stepFrame);
   }
 
   function useMissedStopFlow() {
+    cancelSimulationAnimation(true);
+    geometryAbortRef.current?.abort();
+    setRouteGeometry(null);
+    setGeometryStatus('idle');
+    setMapExpanded(false);
     setRecoveryMode(true);
-    setActiveJourney(false);
     setPendingConfirm(null);
     const uiMsg =
       language === 'hi-IN'
@@ -1120,17 +1372,29 @@ export default function App() {
   }
 
   function chooseRoute(index: number) {
+    cancelSimulationAnimation(true);
     setSelectedRoute(index);
-    setStopIndex(0);
-    setActiveJourney(false);
     const route = routes[index];
     if (route) {
       speak(buildRouteChoiceSpeech(route, language, recoveryMode), language, voiceEnabled);
     }
   }
 
+  /** Called when the rider explicitly clicks a route card — selects AND opens the expanded map. */
+  function chooseRouteAndOpen(index: number) {
+    chooseRoute(index);
+    // Point the modal's return-focus at the card that was clicked
+    modalReturnFocusRef.current = cardFocusRefsRef.current.get(index) ?? null;
+    setMapExpanded(true);
+  }
+
   function handleReset() {
     stopAudioPlayback();
+    cancelSimulationAnimation(true);
+    geometryAbortRef.current?.abort();
+    setRouteGeometry(null);
+    setGeometryStatus('idle');
+    setMapExpanded(false);
     setOrigin('');
     setOriginStopId(null);
     setDestination('');
@@ -1142,8 +1406,6 @@ export default function App() {
     setRoutes([]);
     setNearbyAlternatives([]);
     setLastPlanResult(null);
-    setActiveJourney(false);
-    setStopIndex(0);
     setError('');
     setConfirmText('');
     setPendingConfirm(null);
@@ -1331,12 +1593,25 @@ export default function App() {
     onSelectNearbyAlternative: handleSelectNearbyAlternative,
     selectedRoute,
     onSelectRoute: chooseRoute,
+    onSelectRouteAndOpen: chooseRouteAndOpen,
+    onRegisterCardRef: (idx: number, el: HTMLButtonElement | null) => {
+      cardFocusRefsRef.current.set(idx, el);
+    },
     recoveryMode,
     onEnterRecovery: useMissedStopFlow,
     onExitRecovery: () => setRecoveryMode(false),
     onRunRecoveryStop: handleRunRecoverySearch,
     activeJourney,
+    journeyCompleted,
     stopIndex,
+    isAnimating,
+    routeGeometry,
+    geometryStatus,
+    getSimulationSnapshot,
+    subscribeSimulation,
+    onOpenExpandedMap: () => setMapExpanded(true),
+    expandButtonRef: mobileExpandBtnRef,
+    showMapPreview: isMobileViewport && !mapExpanded,
     onStartJourney: startJourney,
     onAdvanceStop: advanceStop,
     voiceState,
@@ -1804,55 +2079,66 @@ export default function App() {
                   onRunShortcut={handleRunShortcut}
                 />
 
-                  <JourneySchematicCard
-                    language={language}
-                    routes={routes}
-                    selectedRoute={selectedRoute}
-                    onSelectRoute={chooseRoute}
-                    origin={origin}
-                    destination={destination}
-                    originStopId={originStopId}
-                    destinationStopId={destinationStopId}
-                    serviceDate={serviceDate}
-                    recoveryMode={recoveryMode}
-                    onEnterRecovery={useMissedStopFlow}
-                    onExitRecovery={() => setRecoveryMode(false)}
-                    onOriginChange={(val) => {
-                      setOrigin(val);
-                      setOriginStopId(null);
-                      setAmbiguousOrigin([]);
-                    }}
-                    onOriginFocus={setOriginFocused}
-                    originFocused={originFocused}
-                    originSuggestions={originSuggestions}
-                    onPickOriginSuggestion={(item) => {
-                      setOrigin(item.display_name);
-                      setOriginStopId(item.stop_id);
-                      setOriginSuggestions([]);
-                      setOriginFocused(false);
-                      setAmbiguousOrigin([]);
-                    }}
-                    ambiguousOrigin={ambiguousOrigin}
-                    onPickAmbiguousOrigin={pickAmbiguousOrigin}
-                    onRunRecoverySearch={handleRunRecoverySearch}
-                    onMicForRecovery={startListening}
-                    activeJourney={activeJourney}
-                    stopIndex={stopIndex}
-                    onStartJourney={startJourney}
-                    onAdvanceStop={advanceStop}
-                    spokenScript={currentSpokenSummary}
-                    isSpeaking={speaking}
-                    onSpeakGuide={() => speak(currentSpokenSummary, language, true)}
-                    onStopSpeaking={stopAudioPlayback}
-                    loading={loading}
-                    error={error}
-                    notice={notice}
-                    scheduleNote={scheduleNote}
-                    nearbyAlternatives={nearbyAlternatives}
-                    onSelectNearbyAlternative={handleSelectNearbyAlternative}
-                  />
-                </div>
+                <JourneySchematicCard
+                  language={language}
+                  routes={routes}
+                  selectedRoute={selectedRoute}
+                  onSelectRoute={chooseRoute}
+                  onSelectRouteAndOpen={chooseRouteAndOpen}
+                  onRegisterCardRef={(idx, el) => { cardFocusRefsRef.current.set(idx, el); }}
+                  origin={origin}
+                  destination={destination}
+                  originStopId={originStopId}
+                  destinationStopId={destinationStopId}
+                  serviceDate={serviceDate}
+                  recoveryMode={recoveryMode}
+                  onEnterRecovery={useMissedStopFlow}
+                  onExitRecovery={() => setRecoveryMode(false)}
+                  onOriginChange={(val) => {
+                    setOrigin(val);
+                    setOriginStopId(null);
+                    setAmbiguousOrigin([]);
+                  }}
+                  onOriginFocus={setOriginFocused}
+                  originFocused={originFocused}
+                  originSuggestions={originSuggestions}
+                  onPickOriginSuggestion={(item) => {
+                    setOrigin(item.display_name);
+                    setOriginStopId(item.stop_id);
+                    setOriginSuggestions([]);
+                    setOriginFocused(false);
+                    setAmbiguousOrigin([]);
+                  }}
+                  ambiguousOrigin={ambiguousOrigin}
+                  onPickAmbiguousOrigin={pickAmbiguousOrigin}
+                  onRunRecoverySearch={handleRunRecoverySearch}
+                  onMicForRecovery={startListening}
+                  activeJourney={activeJourney}
+                  journeyCompleted={journeyCompleted}
+                  stopIndex={stopIndex}
+                  isAnimating={isAnimating}
+                  routeGeometry={routeGeometry}
+                  geometryStatus={geometryStatus}
+                  getSimulationSnapshot={getSimulationSnapshot}
+                  subscribeSimulation={subscribeSimulation}
+                  onOpenExpandedMap={() => setMapExpanded(true)}
+                  expandButtonRef={desktopExpandBtnRef}
+                  showMapPreview={!isMobileViewport && !mapExpanded}
+                  onStartJourney={startJourney}
+                  onAdvanceStop={advanceStop}
+                  spokenScript={currentSpokenSummary}
+                  isSpeaking={speaking}
+                  onSpeakGuide={() => speak(currentSpokenSummary, language, true)}
+                  onStopSpeaking={stopAudioPlayback}
+                  loading={loading}
+                  error={error}
+                  notice={notice}
+                  scheduleNote={scheduleNote}
+                  nearbyAlternatives={nearbyAlternatives}
+                  onSelectNearbyAlternative={handleSelectNearbyAlternative}
+                />
               </div>
+            </div>
 
             {/* 3-STEP EXPLANATION STRIP */}
             <section className="steps-strip" aria-label="How NammaSafar works">
@@ -1894,6 +2180,32 @@ export default function App() {
           </div>
         </footer>
       </div>
+
+      {/* EXPANDED INTERACTIVE ROUTE MAP & JOURNEY SIMULATION DIALOG */}
+      {activeRoute && routes.length > 0 && (
+        <ExpandedRouteMapModal
+          isOpen={mapExpanded}
+          onClose={() => setMapExpanded(false)}
+          returnFocusRef={modalReturnFocusRef.current ? modalReturnFocusRef : (isMobileViewport ? mobileExpandBtnRef : desktopExpandBtnRef)}
+          language={language}
+          route={activeRoute}
+          geometry={routeGeometry}
+          geometryStatus={geometryStatus}
+          activeJourney={activeJourney}
+          journeyCompleted={journeyCompleted}
+          stopIndex={stopIndex}
+          isAnimating={isAnimating}
+          getSimulationSnapshot={getSimulationSnapshot}
+          subscribeSimulation={subscribeSimulation}
+          onStartJourney={startJourney}
+          onAdvanceStop={advanceStop}
+          onEnterRecovery={useMissedStopFlow}
+          onRunRecoveryStop={handleRunRecoverySearch}
+          isSpeaking={speaking}
+          onSpeakGuide={() => speak(currentSpokenSummary, language, true)}
+          onStopSpeaking={stopAudioPlayback}
+        />
+      )}
 
       {/* LIVE GTFS TRANSPARENCY MODAL */}
       {showGtfsModal && (

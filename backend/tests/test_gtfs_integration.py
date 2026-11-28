@@ -1565,6 +1565,148 @@ F25,R_375D,Z_BSK_F,Z_KGR_F,
         self.assertIn("Bus MF-18T fare unknown", f3["breakdown_display"])
         self.assertIn("Total unavailable", f3["breakdown_display"])
 
+    def test_shape_import_loop_slicing_order_matching_and_fallback(self) -> None:
+        files = {
+            "agency.txt": """
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+BMTC,BMTC,https://mybmtc.karnataka.gov.in/english,Asia/Kolkata,en
+""",
+            "stops.txt": """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,zone_id
+LP_HUB,6001,Loop Center,12.9000,77.5000,Z1
+LP_NORTH,6002,Loop North,12.9100,77.5000,Z2
+LP_EAST,6003,Loop East,12.9000,77.5100,Z3
+LP_END,6004,Loop Terminal,12.8900,77.5000,Z4
+WALK_X,6005,Walk Transfer Bay,12.8915,77.5015,Z5
+FINAL_Z,6006,Final Destination,12.8800,77.5020,Z6
+""",
+            "routes.txt": """
+route_id,agency_id,route_short_name,route_long_name,route_type,route_desc
+R_DIST_LOOP,BMTC,MF-46D,Loop With Dist,3,Ordinary
+R_NODIST_LOOP,BMTC,MF-46N,Loop Missing Dist,3,Ordinary
+R_NEXT_BUS,BMTC,227-X,Transfer Connecting Line,3,Ordinary
+""",
+            "calendar.txt": """
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+WK,1,1,1,1,1,1,1,20261101,20261231
+""",
+            "transfers.txt": """
+from_stop_id,to_stop_id,transfer_type,min_transfer_time
+LP_END,WALK_X,2,120
+""",
+            "trips.txt": """
+route_id,service_id,trip_id,trip_headsign,direction_id,shape_id
+R_DIST_LOOP,WK,T_DIST,Loop Terminal,0,SH_DIST
+R_NODIST_LOOP,WK,T_NODIST,Loop Terminal,0,SH_NODIST
+R_NEXT_BUS,WK,T_NEXT,Final Destination,0,
+""",
+            "stop_times.txt": """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type,shape_dist_traveled
+T_DIST,09:00:00,09:00:00,LP_HUB,1,0,0,0.0
+T_DIST,09:05:00,09:05:00,LP_NORTH,2,0,0,1112.0
+T_DIST,09:10:00,09:10:00,LP_EAST,3,0,0,2685.0
+T_DIST,09:15:00,09:15:00,LP_HUB,4,0,0,3797.0
+T_DIST,09:20:00,09:20:00,LP_END,5,0,0,4909.0
+T_NODIST,10:00:00,10:00:00,LP_HUB,1,0,0,
+T_NODIST,10:05:00,10:05:00,LP_NORTH,2,0,0,
+T_NODIST,10:10:00,10:10:00,LP_EAST,3,0,0,
+T_NODIST,10:15:00,10:15:00,LP_HUB,4,0,0,
+T_NODIST,10:20:00,10:20:00,LP_END,5,0,0,
+T_NEXT,10:30:00,10:30:00,WALK_X,1,0,0,
+T_NEXT,10:40:00,10:40:00,FINAL_Z,2,0,0,
+""",
+            "shapes.txt": """
+shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled
+SH_DIST,12.9000,77.5000,0,0.0
+SH_DIST,12.9050,77.5000,1,556.0
+SH_DIST,12.9100,77.5000,2,1112.0
+SH_DIST,12.9050,77.5050,3,1898.0
+SH_DIST,12.9000,77.5100,4,2685.0
+SH_DIST,12.9000,77.5050,5,3241.0
+SH_DIST,12.9000,77.5000,6,3797.0
+SH_DIST,12.8950,77.5000,7,4353.0
+SH_DIST,12.8900,77.5000,8,4909.0
+SH_NODIST,12.9000,77.5000,0,
+SH_NODIST,12.9050,77.5000,1,
+SH_NODIST,12.9100,77.5000,2,
+SH_NODIST,12.9050,77.5050,3,
+SH_NODIST,12.9000,77.5100,4,
+SH_NODIST,12.9000,77.5050,5,
+SH_NODIST,12.9000,77.5000,6,
+SH_NODIST,12.8950,77.5000,7,
+SH_NODIST,12.8900,77.5000,8,
+""",
+        }
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        st_h, health = call_api(app, "GET", "/api/health")
+        self.assertEqual(st_h, 200)
+        self.assertTrue(health["shape_ready"])
+        self.assertEqual(health["counts"]["shapes"], 2)
+        self.assertEqual(health["counts"]["shape_points"], 18)
+
+        # Planned route on loop from second visit LP_HUB (seq=4) -> LP_END (seq=5) selects only boarded portion.
+        st_p, plan_res = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={
+                "origin_stop_id": "LP_HUB",
+                "destination_stop_id": "LP_END",
+                "service_date": "2026-11-28",
+                "departure_time": "08:55",
+            },
+        )
+        self.assertEqual(st_p, 200)
+        dist_route = next(r for r in plan_res["routes"] if r["segments"][0]["trip_id"] == "T_DIST")
+        nodist_route = next(r for r in plan_res["routes"] if r["segments"][0]["trip_id"] == "T_NODIST")
+        self.assertEqual(dist_route["segments"][0]["board_seq"], 4)
+        self.assertEqual(dist_route["segments"][0]["alight_seq"], 5)
+        self.assertEqual(nodist_route["segments"][0]["board_seq"], 4)
+        self.assertEqual(nodist_route["segments"][0]["alight_seq"], 5)
+
+        # 1. Valid shape_dist_traveled slices strictly the southern tail (lat <= 12.9000, never northern 12.9100 loop).
+        st_g1, geo1 = call_api(app, "POST", "/api/route-geometry", json_body={"legs": [dist_route["segments"][0]]})
+        self.assertEqual(st_g1, 200)
+        leg1 = geo1["legs"][0]
+        self.assertEqual(leg1["geometry_source"], "shape_dist_traveled")
+        self.assertFalse(leg1["is_approximate"])
+        self.assertTrue(all(pt[0] <= 12.9001 for pt in leg1["coordinates"]))
+        self.assertEqual(len(leg1["stops"]), 2)
+        self.assertGreater(leg1["total_distance_m"], 900.0)
+
+        # 2. Missing shape_dist_traveled forward-matches the full loop monotonically so seq=4..5 stays strictly south too!
+        st_g2, geo2 = call_api(app, "POST", "/api/route-geometry", json_body={"legs": [nodist_route["segments"][0]]})
+        self.assertEqual(st_g2, 200)
+        leg2 = geo2["legs"][0]
+        self.assertEqual(leg2["geometry_source"], "shape_order_matched")
+        self.assertFalse(leg2["is_approximate"])
+        self.assertTrue(all(pt[0] <= 12.9001 for pt in leg2["coordinates"]))
+        self.assertLess(leg2["total_distance_m"], 1500.0)
+
+        # 3. Missing shape_id leg falls back to clearly-labeled approximate stop_fallback alongside walking transfer leg.
+        st_xfer, xfer_res = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={
+                "origin_stop_id": "LP_EAST",
+                "destination_stop_id": "FINAL_Z",
+                "service_date": "2026-11-28",
+                "departure_time": "09:55",
+            },
+        )
+        self.assertEqual(st_xfer, 200)
+        xroute = next(r for r in xfer_res["routes"] if r["segments"][0]["trip_id"] == "T_NODIST")
+        st_gx, geox = call_api(app, "POST", "/api/route-geometry", json_body={"legs": xroute["segments"]})
+        self.assertEqual(st_gx, 200)
+        self.assertEqual(geox["legs"][0]["geometry_source"], "shape_order_matched")
+        self.assertEqual(geox["legs"][1]["geometry_source"], "stop_fallback")
+        self.assertTrue(geox["legs"][1]["is_approximate"])
+        self.assertTrue(geox["has_approximate_leg"])
+
 
 if __name__ == "__main__":
     unittest.main()

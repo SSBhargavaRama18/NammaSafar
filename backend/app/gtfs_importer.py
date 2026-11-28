@@ -261,7 +261,16 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             arrival_time TEXT,
             departure_time TEXT,
             pickup_type INTEGER NOT NULL DEFAULT 0,
-            drop_off_type INTEGER NOT NULL DEFAULT 0
+            drop_off_type INTEGER NOT NULL DEFAULT 0,
+            shape_dist_traveled REAL
+        );
+
+        CREATE TABLE shapes (
+            shape_id TEXT NOT NULL,
+            shape_pt_sequence INTEGER NOT NULL,
+            shape_pt_lat REAL NOT NULL,
+            shape_pt_lon REAL NOT NULL,
+            shape_dist_traveled REAL
         );
 
         CREATE TABLE fare_attributes (
@@ -312,6 +321,8 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
         CREATE INDEX idx_pattern_stops_pid_seq ON pattern_stops(pattern_id, stop_sequence);
 
         CREATE INDEX idx_stop_times_stop_trip ON stop_times(stop_id, trip_id, stop_sequence);
+
+        CREATE INDEX idx_shapes_id_seq ON shapes(shape_id, shape_pt_sequence);
 
         CREATE INDEX idx_fare_rules_lookup ON fare_rules(route_id, origin_id, destination_id);
         CREATE INDEX idx_fare_rules_fare_id ON fare_rules(fare_id);
@@ -744,6 +755,7 @@ def import_gtfs_zip(
                         dep_raw or arr_raw,
                         _to_int(r.get("pickup_type"), 0),
                         _to_int(r.get("drop_off_type"), 0),
+                        _to_optional_float(r.get("shape_dist_traveled")),
                     )
                 )
                 stop_time_count += 1
@@ -752,8 +764,8 @@ def import_gtfs_zip(
                         """
                         INSERT INTO stop_times(
                             trip_id, stop_sequence, stop_id, arrival_sec, departure_sec,
-                            arrival_time, departure_time, pickup_type, drop_off_type
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            arrival_time, departure_time, pickup_type, drop_off_type, shape_dist_traveled
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         st_batch,
                     )
@@ -763,13 +775,48 @@ def import_gtfs_zip(
                     """
                     INSERT INTO stop_times(
                         trip_id, stop_sequence, stop_id, arrival_sec, departure_sec,
-                        arrival_time, departure_time, pickup_type, drop_off_type
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        arrival_time, departure_time, pickup_type, drop_off_type, shape_dist_traveled
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     st_batch,
                 )
             if stop_time_count == 0:
                 raise GTFSImportError("stop_times.txt has no records.")
+
+            # 10b. Optional shapes.txt (stream in batches for accurate road polyline display)
+            shape_point_count = 0
+            distinct_shapes: set[str] = set()
+            if "shapes.txt" in names:
+                sh_batch = []
+                for r in _iter_csv_rows(zf, "shapes.txt"):
+                    sh_id = str(r.get("shape_id", "")).strip()
+                    lat = _to_optional_float(r.get("shape_pt_lat"))
+                    lon = _to_optional_float(r.get("shape_pt_lon"))
+                    if not sh_id or lat is None or lon is None:
+                        continue
+                    sh_seq = _to_int(r.get("shape_pt_sequence"), 0)
+                    sh_dist = _to_optional_float(r.get("shape_dist_traveled"))
+                    sh_batch.append((sh_id, sh_seq, lat, lon, sh_dist))
+                    distinct_shapes.add(sh_id)
+                    shape_point_count += 1
+                    if len(sh_batch) >= BATCH_SIZE:
+                        conn.executemany(
+                            """
+                            INSERT INTO shapes(shape_id, shape_pt_sequence, shape_pt_lat, shape_pt_lon, shape_dist_traveled)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            sh_batch,
+                        )
+                        sh_batch.clear()
+                if sh_batch:
+                    conn.executemany(
+                        """
+                        INSERT INTO shapes(shape_id, shape_pt_sequence, shape_pt_lat, shape_pt_lon, shape_dist_traveled)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        sh_batch,
+                    )
+            shape_count = len(distinct_shapes)
 
             # 11. Optional fare_attributes.txt and fare_rules.txt (stream in batches)
             fare_attribute_count = 0
@@ -870,6 +917,8 @@ def import_gtfs_zip(
                 ("trip_count", str(trip_count)),
                 ("pattern_count", str(pattern_count)),
                 ("stop_time_count", str(stop_time_count)),
+                ("shape_count", str(shape_count)),
+                ("shape_point_count", str(shape_point_count)),
                 ("fare_attribute_count", str(fare_attribute_count)),
                 ("fare_rule_count", str(fare_rule_count)),
                 ("licence", SOURCE_LICENCE),
@@ -892,6 +941,8 @@ def import_gtfs_zip(
             "trips": trip_count,
             "patterns": pattern_count,
             "stop_times": stop_time_count,
+            "shapes": shape_count,
+            "shape_points": shape_point_count,
             "fare_attributes": fare_attribute_count,
             "fare_rules": fare_rule_count,
             "service_start_date": service_start,
@@ -944,6 +995,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "Import complete: "
         f"{summary['routes']} routes, {summary['stops']} stops ({summary['boardable_stops']} boardable), "
         f"{summary['trips']} trips ({summary['patterns']} patterns), {summary['stop_times']} stop_times, "
+        f"{summary['shapes']} shapes ({summary['shape_points']} pts), "
         f"{summary['fare_attributes']} fare_attributes, {summary['fare_rules']} fare_rules | "
         f"service {summary['service_start_date']}..{summary['service_end_date']} | sha256={summary['zip_sha256']}"
     )

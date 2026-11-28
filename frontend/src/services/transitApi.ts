@@ -1,4 +1,4 @@
-import { HealthResponse, StopCandidate } from '../types/transit';
+import { HealthResponse, RouteGeometryResponse, RouteOption, StopCandidate } from '../types/transit';
 import {
   ParsedRouteApiOutcome,
   parseRouteApiPayload,
@@ -101,4 +101,33 @@ export async function synthesizeKannadaTtsBlob(
     throw new Error(detailMsg);
   }
   return res.blob();
+}
+
+export async function fetchRouteGeometry(
+  route: RouteOption,
+  signal?: AbortSignal,
+): Promise<RouteGeometryResponse> {
+  const payload = {
+    route_id: route.id,
+    legs: route.segments.map((seg) => ({
+      trip_id: seg.trip_id || undefined,
+      route_id: seg.line_id || undefined,
+      board_seq: seg.board_seq ?? undefined,
+      alight_seq: seg.alight_seq ?? undefined,
+      stop_ids: seg.stop_ids || [],
+      stop_sequences: seg.stop_sequences || [],
+    })),
+  };
+
+  const res = await fetch('/api/route-geometry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok) {
+    throw new Error(`Route geometry request failed (${res.status})`);
+  }
+  return (await res.json()) as RouteGeometryResponse;
 }

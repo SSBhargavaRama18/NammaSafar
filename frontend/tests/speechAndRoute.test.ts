@@ -12,7 +12,13 @@ import {
   getRouteTimingSummary,
   getSegmentFrequencyLabel,
 } from '../src/utils/routeAdapter';
-import type { PlanResponse, RouteFare, RouteOption } from '../src/types/transit';
+import {
+  buildFallbackGeometry,
+  buildRouteTimeline,
+  getMarkerStateAtSnapshot,
+  isStepWalkingTransition,
+} from '../src/utils/journeySimulation';
+import type { PlanResponse, RouteFare, RouteGeometryResponse, RouteOption } from '../src/types/transit';
 
 test('extracts origin and destination across Hindi, mixed-script, Kannada, and English', () => {
   assert.deepEqual(extractPlacesFromTranscript('बनशंकरी से आर आर नगर जाना है'), {
@@ -221,4 +227,135 @@ test('timing, wait breakdown, after-midnight formatting, and labeled bus frequen
     getSegmentFrequencyLabel(route.segments[1]),
     'Bus 401-R: 68 trips from 11:28 (96 total/day)',
   );
+});
+
+test('route timeline distinguishes walking transfers, animates bus along shape distance, and builds approximate fallback', () => {
+  const walkTransferRoute: RouteOption = {
+    id: 'xfer-walk-route',
+    label: 'Bus 263 + Bus 227-T',
+    transfer_count: 1,
+    stop_count: 2,
+    stops: ['Stop O', 'Bay A', 'Bay B', 'Dest Z'],
+    transfers: [
+      {
+        from_stop_id: 'BAY_A',
+        from_stop_name: 'Bay A',
+        to_stop_id: 'BAY_B',
+        to_stop_name: 'Bay B',
+        min_transfer_time: 120,
+        scheduled_wait_minutes: 6,
+        walk_meters: 85,
+        same_stop: false,
+      },
+    ],
+    segments: [
+      {
+        line_id: 'R1',
+        line_name: '263',
+        route_short_name: '263',
+        stops: ['Stop O', 'Bay A'],
+        stop_ids: ['O', 'BAY_A'],
+        stop_coordinates: [
+          [12.9000, 77.4800],
+          [12.9100, 77.4850],
+        ],
+      },
+      {
+        line_id: 'R2',
+        line_name: '227-T',
+        route_short_name: '227-T',
+        stops: ['Bay B', 'Dest Z'],
+        stop_ids: ['BAY_B', 'Z'],
+        stop_coordinates: [
+          [12.9108, 77.4855],
+          [12.9300, 77.5150],
+        ],
+      },
+    ],
+  };
+
+  assert.equal(isStepWalkingTransition(walkTransferRoute, 0), false);
+  assert.equal(isStepWalkingTransition(walkTransferRoute, 1), true);
+  assert.equal(isStepWalkingTransition(walkTransferRoute, 2), false);
+
+  const fallback = buildFallbackGeometry(walkTransferRoute);
+  assert.equal(fallback.has_approximate_leg, true);
+  assert.equal(fallback.legs[0].geometry_source, 'stop_fallback');
+
+  const roadGeometry: RouteGeometryResponse = {
+    route_id: walkTransferRoute.id,
+    shape_available: true,
+    has_approximate_leg: false,
+    bounds: [
+      [12.9000, 77.4800],
+      [12.9300, 77.5150],
+    ],
+    legs: [
+      {
+        leg_index: 0,
+        geometry_source: 'shape_dist_traveled',
+        is_approximate: false,
+        total_distance_m: 1400,
+        coordinates: [
+          [12.9000, 77.4800],
+          [12.9050, 77.4830],
+          [12.9100, 77.4850],
+        ],
+        cum_distances_m: [0, 700, 1400],
+        stops: [
+          { stop_index: 0, stop_id: 'O', stop_sequence: 1, stop_name: 'Stop O', lat: 12.9000, lon: 77.4800, distance_along_leg_m: 0 },
+          { stop_index: 1, stop_id: 'BAY_A', stop_sequence: 2, stop_name: 'Bay A', lat: 12.9100, lon: 77.4850, distance_along_leg_m: 1400 },
+        ],
+      },
+      {
+        leg_index: 1,
+        geometry_source: 'shape_dist_traveled',
+        is_approximate: false,
+        total_distance_m: 3800,
+        coordinates: [
+          [12.9108, 77.4855],
+          [12.9200, 77.5000],
+          [12.9300, 77.5150],
+        ],
+        cum_distances_m: [0, 1900, 3800],
+        stops: [
+          { stop_index: 0, stop_id: 'BAY_B', stop_sequence: 1, stop_name: 'Bay B', lat: 12.9108, lon: 77.4855, distance_along_leg_m: 0 },
+          { stop_index: 1, stop_id: 'Z', stop_sequence: 2, stop_name: 'Dest Z', lat: 12.9300, lon: 77.5150, distance_along_leg_m: 3800 },
+        ],
+      },
+    ],
+  };
+
+  const tl = buildRouteTimeline(walkTransferRoute, roadGeometry);
+  assert.equal(tl.walkingConnectors.length, 1);
+  assert.equal(tl.hasApproximateLeg, false);
+
+  // Mid-animation on Leg 1 follows the curved road midpoint (12.9050, 77.4830), NOT straight line!
+  const midBus1 = getMarkerStateAtSnapshot(tl, {
+    activeJourney: true,
+    journeyCompleted: false,
+    stopIndex: 0,
+    isAnimating: true,
+    fromStopIndex: 0,
+    toStopIndex: 1,
+    progress: 0.5,
+    isWalking: false,
+  });
+  assert.equal(midBus1.mode, 'bus');
+  assert.equal(midBus1.busNumber, '263');
+  assert.ok(Math.abs((midBus1.lat ?? 0) - 12.9050) < 1e-5);
+  assert.ok(Math.abs((midBus1.lon ?? 0) - 77.4830) < 1e-5);
+
+  // Mid-animation across Bay A -> Bay B MUST be walk mode (never animating a bus along walking link)!
+  const midWalk = getMarkerStateAtSnapshot(tl, {
+    activeJourney: true,
+    journeyCompleted: false,
+    stopIndex: 1,
+    isAnimating: true,
+    fromStopIndex: 1,
+    toStopIndex: 2,
+    progress: 0.5,
+    isWalking: true,
+  });
+  assert.equal(midWalk.mode, 'walk');
 });

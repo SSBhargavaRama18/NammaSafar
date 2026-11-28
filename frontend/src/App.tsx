@@ -7,10 +7,12 @@ import {
   Calendar,
   CheckCircle2,
   CircleHelp,
+  Clock,
   Database,
   HelpCircle,
   Languages,
   MapPin,
+  Mic,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -55,6 +57,8 @@ import {
 } from './types/transit';
 import {
   formatStopMeta,
+  getBengaluruCurrentHHMM,
+  getBengaluruTodayIso,
   getErrorMessage,
 } from './utils/routeAdapter';
 
@@ -84,7 +88,9 @@ export default function App() {
   const [originStopId, setOriginStopId] = useState<string | null>(null);
   const [destination, setDestination] = useState('');
   const [destinationStopId, setDestinationStopId] = useState<string | null>(null);
-  const [serviceDate, setServiceDate] = useState('');
+  const [serviceDate, setServiceDate] = useState(() => getBengaluruTodayIso());
+  const [departureTime, setDepartureTime] = useState(() => getBengaluruCurrentHHMM());
+  const departureTimeDirtyRef = useRef(false);
 
   const [originSuggestions, setOriginSuggestions] = useState<StopCandidate[]>([]);
   const [destSuggestions, setDestSuggestions] = useState<StopCandidate[]>([]);
@@ -104,6 +110,11 @@ export default function App() {
 
   // Voice & TTS state
   const [listening, setListening] = useState(false);
+  const [voiceTarget, setVoiceTarget] = useState<'full' | 'origin' | 'destination'>('full');
+  const voiceTargetRef = useRef<'full' | 'origin' | 'destination'>('full');
+  const originStateRef = useRef({ text: '', stopId: null as string | null });
+  const destStateRef = useRef({ text: '', stopId: null as string | null });
+  const recoveryModeRef = useRef(false);
   const [speaking, setSpeaking] = useState(false);
   const [speechRate, setSpeechRate] = useState(0.94);
   const [speechProgressIndex, setSpeechProgressIndex] = useState(0);
@@ -143,6 +154,24 @@ export default function App() {
 
   const currentLanguage = useMemo(() => getLanguageConfig(language), [language]);
   const activeRoute = routes[selectedRoute];
+
+  useEffect(() => {
+    originStateRef.current = { text: origin, stopId: originStopId };
+    destStateRef.current = { text: destination, stopId: destinationStopId };
+    recoveryModeRef.current = recoveryMode;
+  }, [origin, originStopId, destination, destinationStopId, recoveryMode]);
+
+  function handleServiceDateChange(nextDate: string) {
+    setServiceDate(nextDate);
+    if (!departureTimeDirtyRef.current && nextDate === getBengaluruTodayIso()) {
+      setDepartureTime(getBengaluruCurrentHHMM());
+    }
+  }
+
+  function handleDepartureTimeChange(nextTime: string) {
+    departureTimeDirtyRef.current = Boolean(nextTime);
+    setDepartureTime(nextTime);
+  }
 
   const voiceState: VoiceState = listening
     ? 'listening'
@@ -476,6 +505,8 @@ export default function App() {
     isRecovery = recoveryMode,
     nextOriginStopId: string | null = originStopId,
     nextDestStopId: string | null = destinationStopId,
+    nextServiceDate = serviceDate,
+    nextDepartureTime = departureTime,
   ) {
     setError('');
     setConfirmText('');
@@ -494,7 +525,8 @@ export default function App() {
         originStopId: nextOriginStopId,
         destination: nextDestination,
         destinationStopId: nextDestStopId,
-        serviceDate,
+        serviceDate: nextServiceDate,
+        departureTime: nextDepartureTime,
         isRecovery,
       });
 
@@ -529,6 +561,8 @@ export default function App() {
       setDestination(result.destination);
       if (result.origin_stop) setOriginStopId(result.origin_stop.stop_id);
       if (result.destination_stop) setDestinationStopId(result.destination_stop.stop_id);
+      if (result.service_date) setServiceDate(result.service_date);
+      if (result.departure_time) setDepartureTime(result.departure_time);
       setRoutes(result.routes);
       setNearbyAlternatives(result.nearby_alternatives || []);
       setSelectedRoute(0);
@@ -547,8 +581,20 @@ export default function App() {
       const msg = getErrorMessage(err);
       setRoutes([]);
       setLastPlanResult(null);
-      if (err instanceof PlannerApiError && err.nearbyAlternatives && err.nearbyAlternatives.length > 0) {
-        setNearbyAlternatives(err.nearbyAlternatives);
+      if (err instanceof PlannerApiError) {
+        if (err.nearbyAlternatives && err.nearbyAlternatives.length > 0) {
+          setNearbyAlternatives(err.nearbyAlternatives);
+        }
+        const resolvedOrig = err.detail?.resolved_origin as StopCandidate | undefined;
+        if (resolvedOrig?.stop_id) {
+          setOrigin(resolvedOrig.display_name || resolvedOrig.stop_name);
+          setOriginStopId(resolvedOrig.stop_id);
+        }
+        const resolvedDest = err.detail?.resolved_destination as StopCandidate | undefined;
+        if (resolvedDest?.stop_id) {
+          setDestination(resolvedDest.display_name || resolvedDest.stop_name);
+          setDestinationStopId(resolvedDest.stop_id);
+        }
       }
       setError(msg);
       setStatus('Could not find a route');
@@ -580,16 +626,28 @@ export default function App() {
     text: string,
     confidence = 1,
     alternatives?: SpeechRecognitionResultLike[],
+    targetOverride?: 'full' | 'origin' | 'destination',
   ) {
     const cleaned = text.trim();
+    const targetMode = targetOverride || voiceTargetRef.current;
+    voiceTargetRef.current = 'full';
+    setVoiceTarget('full');
     setTranscript(cleaned);
     setHindiChoice(null);
+    setError('');
     if (!cleaned) {
       setError(currentLanguage.retry);
       return;
     }
 
+    const activeOrigin = originStateRef.current.text;
+    const activeOriginId = originStateRef.current.stopId;
+    const activeDest = destStateRef.current.text;
+    const activeDestId = destStateRef.current.stopId;
+    const activeRecovery = recoveryModeRef.current;
+
     if (
+      targetMode === 'full' &&
       /(missed my stop|missed the stop|wrong bus|wrong stop|ಮಿಸ್|ತಪ್ಪು ಬಸ್|ಸ್ಟಾಪ್ ಮಿಸ್|स्टॉप छूट|गलत बस)/i.test(
         cleaned,
       )
@@ -619,9 +677,68 @@ export default function App() {
       return;
     }
 
+    // Destination-only or Origin-only voice correction keeps the other confirmed stop & its GTFS ID intact.
+    if (targetMode === 'destination') {
+      const parsedPair = extractPlacesFromTranscript(cleaned);
+      const nextDestPhrase = parsedPair?.destination || extractSingleDestinationPhrase(cleaned) || cleaned;
+      setDestination(nextDestPhrase);
+      setDestinationStopId(null);
+      setAmbiguousDest([]);
+
+      if (language === 'hi-IN') {
+        const hindiCheck = analyzeHindiConfusableSpeech(
+          cleaned,
+          confidence,
+          alternatives,
+          null,
+          nextDestPhrase,
+          false,
+        );
+        if (hindiCheck) {
+          setHindiChoice({
+            field: 'destination',
+            heardPhrase: hindiCheck.heardPhrase,
+            rrQuery: hindiCheck.rrQuery,
+            heardLabel: `“${hindiCheck.heardPhrase}” खोजें`,
+            rrLabel: hindiCheck.competingPhrases[0] && hindiCheck.rrQuery === hindiCheck.competingPhrases[0]
+              ? ( /आर|raj|rr/i.test(hindiCheck.rrQuery) ? 'आर आर नगर (RR Nagar) चुनें' : `“${hindiCheck.rrQuery}” चुनें` )
+              : 'आर आर नगर (RR Nagar) चुनें',
+            recovery: activeRecovery,
+          });
+          const clarifyMsg = hindiCheck.hasRrAlternative || hindiCheck.competingPhrases.length > 0
+            ? `शुरुआती स्टॉप (${activeOrigin || '—'}) सुरक्षित है। मंज़िल के लिए “${hindiCheck.heardPhrase}” या “${hindiCheck.rrQuery}”?`
+            : `मैंने मंज़िल “${hindiCheck.heardPhrase}” सुनी — क्या आप यही चाहते हैं या “आर आर नगर”?`;
+          setConfirmText(clarifyMsg);
+          speak(clarifyMsg, language, voiceEnabled);
+          return;
+        }
+      }
+
+      if (activeOrigin.trim() || activeOriginId) {
+        await findRoute(activeOrigin, nextDestPhrase, activeRecovery, activeOriginId, null);
+      } else {
+        setConfirmText(`मंज़िल ${nextDestPhrase} चुनी गई। अब शुरुआती स्टॉप चुनें।`);
+      }
+      return;
+    }
+
+    if (targetMode === 'origin') {
+      const parsedPair = extractPlacesFromTranscript(cleaned);
+      const nextOrigPhrase = parsedPair?.origin || extractRecoveryStopPhrase(cleaned) || cleaned;
+      setOrigin(nextOrigPhrase);
+      setOriginStopId(null);
+      setAmbiguousOrigin([]);
+      if (activeDest.trim() || activeDestId) {
+        await findRoute(nextOrigPhrase, activeDest, activeRecovery, null, activeDestId);
+      } else {
+        setConfirmText(`शुरुआती स्टॉप ${nextOrigPhrase} चुना गया। अब मंज़िल बताएं।`);
+      }
+      return;
+    }
+
     const found = extractPlacesFromTranscript(cleaned);
-    const recPhrase = recoveryMode ? (extractRecoveryStopPhrase(cleaned) || cleaned) : '';
-    const singlePhrase = !found && !recoveryMode ? extractSingleDestinationPhrase(cleaned) : '';
+    const recPhrase = activeRecovery ? (extractRecoveryStopPhrase(cleaned) || cleaned) : '';
+    const singlePhrase = !found && !activeRecovery ? extractSingleDestinationPhrase(cleaned) : '';
 
     if (language === 'hi-IN') {
       const hindiCheck = analyzeHindiConfusableSpeech(
@@ -630,7 +747,7 @@ export default function App() {
         alternatives,
         found,
         recPhrase || singlePhrase,
-        recoveryMode,
+        activeRecovery,
       );
       if (hindiCheck) {
         if (found) {
@@ -638,7 +755,7 @@ export default function App() {
           setOriginStopId(null);
           setDestination(found.destination);
           setDestinationStopId(null);
-        } else if (recoveryMode) {
+        } else if (activeRecovery) {
           setOrigin(recPhrase);
           setOriginStopId(null);
         } else {
@@ -647,17 +764,22 @@ export default function App() {
         }
         setAmbiguousOrigin([]);
         setAmbiguousDest([]);
+        const rrBtnLabel = /आर|raj|rr/i.test(hindiCheck.rrQuery)
+          ? 'आर आर नगर (RR Nagar) चुनें'
+          : `“${hindiCheck.rrQuery}” चुनें`;
         setHindiChoice({
           field: hindiCheck.field,
           heardPhrase: hindiCheck.heardPhrase,
           rrQuery: hindiCheck.rrQuery,
           heardLabel: `“${hindiCheck.heardPhrase}” खोजें`,
-          rrLabel: 'आर आर नगर (RR Nagar) चुनें',
-          recovery: recoveryMode,
+          rrLabel: rrBtnLabel,
+          recovery: activeRecovery,
         });
-        const clarifyMsg = hindiCheck.hasRrAlternative
-          ? `आवाज़ में “${hindiCheck.heardPhrase}” और “आर आर नगर” दोनों सुने गए। आप किस स्टॉप के लिए मार्ग चाहते हैं?`
-          : `मैंने “${hindiCheck.heardPhrase}” सुना — क्या आप यही चाहते हैं या “आर आर नगर (RR Nagar)”?`;
+        const altDisplay = /आर|raj|rr/i.test(hindiCheck.rrQuery) ? 'आर आर नगर' : hindiCheck.rrQuery;
+        const clarifyMsg =
+          hindiCheck.hasRrAlternative || hindiCheck.competingPhrases.length > 0
+            ? `आवाज़ में “${hindiCheck.heardPhrase}” और “${altDisplay}” दोनों सुने गए। आप किस स्टॉप के लिए मार्ग चाहते हैं?`
+            : `मैंने “${hindiCheck.heardPhrase}” सुना — क्या आप यही चाहते हैं या “आर आर नगर (RR Nagar)”?`;
         setConfirmText(clarifyMsg);
         speak(clarifyMsg, language, voiceEnabled);
         return;
@@ -687,19 +809,19 @@ export default function App() {
       return;
     }
 
-    if (recoveryMode) {
+    if (activeRecovery) {
       const recStop = recPhrase || cleaned;
       setOrigin(recStop);
       setOriginStopId(null);
-      if (destination.trim()) {
+      if (activeDest.trim() || activeDestId) {
         if (confidence < 0.55) {
           setPendingConfirm('recovery');
           const confirmMsg =
             language === 'hi-IN'
-              ? `मैंने आपका मौजूदा स्टॉप ${recStop} सुना। ${destination} तक मार्ग ढूँढें?`
+              ? `मैंने आपका मौजूदा स्टॉप ${recStop} सुना। ${activeDest} तक मार्ग ढूँढें?`
               : language === 'kn-IN'
-                ? `ನೀವು ಈಗ ${recStop} ನಲ್ಲಿ ಇದ್ದೀರಿ ಎಂದು ಕೇಳಿಸಿತು. ${destination} ಗೆ ಮಾರ್ಗ ಹುಡುಕಲೇ?`
-                : `I heard your current stop is ${recStop}. Find a recovery route to ${destination}?`;
+                ? `ನೀವು ಈಗ ${recStop} ನಲ್ಲಿ ಇದ್ದೀರಿ ಎಂದು ಕೇಳಿಸಿತು. ${activeDest} ಗೆ ಮಾರ್ಗ ಹುಡುಕಲೇ?`
+                : `I heard your current stop is ${recStop}. Find a recovery route to ${activeDest}?`;
           setConfirmText(confirmMsg);
           speak(
             language === 'en-IN' ? `I heard ${recStop}. Should I find a recovery route?` : confirmMsg,
@@ -707,7 +829,7 @@ export default function App() {
             voiceEnabled,
           );
         } else {
-          await findRoute(recStop, destination, true, null, destinationStopId);
+          await findRoute(recStop, activeDest, true, null, activeDestId);
         }
       } else {
         const askDest =
@@ -727,6 +849,14 @@ export default function App() {
     }
 
     const singleQuery = singlePhrase || extractSingleDestinationPhrase(cleaned);
+    // If origin is already locked and user spoke only a destination phrase, keep confirmed origin!
+    if ((activeOrigin.trim() || activeOriginId) && singleQuery) {
+      setDestination(singleQuery);
+      setDestinationStopId(null);
+      await findRoute(activeOrigin, singleQuery, false, activeOriginId, null);
+      return;
+    }
+
     try {
       const hits = await searchStopsApi(singleQuery, 5);
       if (hits.length > 0) {
@@ -773,13 +903,19 @@ export default function App() {
     );
   }
 
-  function startListening() {
+  function startListening(targetMode: 'full' | 'origin' | 'destination' = 'full') {
     setError('');
     setConfirmText('');
-    setTranscript('');
+    if (targetMode === 'full') {
+      setTranscript('');
+    }
+    voiceTargetRef.current = targetMode;
+    setVoiceTarget(targetMode);
     stopAudioPlayback();
     const SpeechRecognition = getSpeechConstructor();
     if (!SpeechRecognition) {
+      voiceTargetRef.current = 'full';
+      setVoiceTarget('full');
       setError(
         'Voice input is not supported in this browser. Open NammaSafar in the latest Google Chrome, or type your locations below.',
       );
@@ -787,23 +923,51 @@ export default function App() {
     }
     try {
       const recognition = new SpeechRecognition();
+      let gotResult = false;
+      let hadError = false;
       recognition.lang = language;
       recognition.continuous = false;
       recognition.interimResults = false;
       recognition.maxAlternatives = 5;
       recognition.onresult = (event) => {
-        const resultList = event.results[0];
-        const primary = resultList?.[0];
-        const alternatives: SpeechRecognitionResultLike[] = [];
-        if (resultList) {
-          for (let i = 0; i < resultList.length; i += 1) {
-            const alt = resultList[i];
-            if (alt?.transcript) alternatives.push(alt);
+        gotResult = true;
+        // Combine multi-chunk results faithfully while preserving all alternatives from result segments.
+        const combinedPrimaryParts: string[] = [];
+        let confSum = 0;
+        let confCount = 0;
+        const altBuckets: string[][] = [];
+        for (let r = 0; r < event.results.length; r += 1) {
+          const resList = event.results[r];
+          if (!resList || resList.length === 0) continue;
+          const p0 = resList[0];
+          if (p0?.transcript) {
+            combinedPrimaryParts.push(p0.transcript.trim());
+            if (typeof p0.confidence === 'number') {
+              confSum += p0.confidence;
+              confCount += 1;
+            }
+          }
+          for (let a = 0; a < resList.length; a += 1) {
+            const altT = resList[a]?.transcript?.trim();
+            if (!altT) continue;
+            if (!altBuckets[a]) altBuckets[a] = [];
+            altBuckets[a].push(altT);
           }
         }
-        void handleTranscript(primary?.transcript || '', primary?.confidence ?? 1, alternatives);
+        const rawPrimary = combinedPrimaryParts.join(' ').trim();
+        const alternatives: SpeechRecognitionResultLike[] = altBuckets
+          .map((parts, idx) => ({
+            transcript: parts.join(' ').trim(),
+            confidence: idx === 0 && confCount > 0 ? confSum / confCount : undefined,
+          }))
+          .filter((item) => Boolean(item.transcript));
+        const finalConfidence = confCount > 0 ? confSum / confCount : 1;
+        void handleTranscript(rawPrimary, finalConfidence, alternatives, targetMode);
       };
       recognition.onerror = (event) => {
+        hadError = true;
+        voiceTargetRef.current = 'full';
+        setVoiceTarget('full');
         const messages: Record<string, string> = {
           'not-allowed': 'Microphone permission is blocked. Allow microphone access in your browser settings.',
           'no-speech': currentLanguage.retry,
@@ -816,13 +980,28 @@ export default function App() {
       };
       recognition.onend = () => {
         setListening(false);
-        setStatus((prev) => (prev === 'Listening…' ? 'Ready when you are' : prev));
+        if (!gotResult && !hadError) {
+          voiceTargetRef.current = 'full';
+          setVoiceTarget('full');
+          setError(currentLanguage.retry);
+          setStatus('Voice input unavailable');
+          return;
+        }
+        setStatus((prev) => (prev.startsWith('Listening') ? 'Ready when you are' : prev));
       };
       recognitionRef.current = recognition;
       recognition.start();
       setListening(true);
-      setStatus('Listening…');
+      setStatus(
+        targetMode === 'destination'
+          ? 'Listening for destination…'
+          : targetMode === 'origin'
+            ? 'Listening for origin…'
+            : 'Listening…',
+      );
     } catch {
+      voiceTargetRef.current = 'full';
+      setVoiceTarget('full');
       setError('Could not start the microphone. Please check browser permission and try again.');
       setListening(false);
     }
@@ -974,6 +1153,9 @@ export default function App() {
     setScheduleNote('');
     setRecoveryMode(false);
     setTranscript('');
+    departureTimeDirtyRef.current = false;
+    setServiceDate(getBengaluruTodayIso());
+    setDepartureTime(getBengaluruCurrentHHMM());
     setStatus('Ready when you are');
   }
 
@@ -1086,7 +1268,9 @@ export default function App() {
     destination,
     destinationStopId,
     serviceDate,
-    onServiceDateChange: setServiceDate,
+    onServiceDateChange: handleServiceDateChange,
+    departureTime,
+    onDepartureTimeChange: handleDepartureTimeChange,
     originFocused,
     destFocused,
     onOriginFocus: setOriginFocused,
@@ -1165,7 +1349,8 @@ export default function App() {
       setVoiceEnabled(next);
     },
     spokenScript: currentSpokenSummary,
-    onMicClick: handleMicClick,
+    onMicClick: () => handleMicClick(),
+    onRepeatDestinationMic: () => startListening('destination'),
     onSpeakGuide: () => speak(currentSpokenSummary, language, true),
     onStopSpeaking: stopAudioPlayback,
     onRunShortcut: handleRunShortcut,
@@ -1389,6 +1574,30 @@ export default function App() {
                                 }}
                                 placeholder="Where do you want to go?"
                               />
+                              <button
+                                type="button"
+                                onClick={() => startListening('destination')}
+                                title={
+                                  origin.trim()
+                                    ? `Speak destination only (keep ${origin})`
+                                    : 'Speak destination'
+                                }
+                                aria-label="Speak destination only"
+                                style={{
+                                  border: 0,
+                                  background: listening && voiceTarget === 'destination' ? '#E05A2B' : 'transparent',
+                                  color: listening && voiceTarget === 'destination' ? '#FFFFFF' : '#E05A2B',
+                                  borderRadius: 8,
+                                  width: 28,
+                                  height: 28,
+                                  display: 'grid',
+                                  placeItems: 'center',
+                                  cursor: 'pointer',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <Mic size={14} />
+                              </button>
                             </div>
                           </div>
 
@@ -1420,28 +1629,48 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Service Date (IST) & GTFS Window Info */}
+                      {/* Service Date (IST) & Common Depart At Or After Time */}
                       <div className="date-schedule-grid">
                         <div className="date-well">
                           <label htmlFor="desktop-service-date">
                             <Calendar size={12} color="#E05A2B" />
-                            <span>SERVICE DATE (IST)</span>
+                            <span>{currentLanguage.serviceDateLabel} (IST)</span>
                           </label>
                           <input
                             id="desktop-service-date"
                             type="date"
                             value={serviceDate}
-                            onChange={(e) => setServiceDate(e.target.value)}
+                            onChange={(e) => handleServiceDateChange(e.target.value)}
                             aria-label="Service date"
                             className="date-input"
                           />
                         </div>
 
                         <div className="date-well">
-                          <label>FEED SCHEDULE SCOPE</label>
-                          <div className="font-mono-code" style={{ marginTop: 5, fontSize: 11.5, fontWeight: 600, color: '#111315' }}>
-                            {serviceDate ? `Selected: ${serviceDate}` : 'Blank = Today (Bengaluru IST)'}
-                          </div>
+                          <label htmlFor="desktop-departure-time" style={{ justifyContent: 'space-between', width: '100%' }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                              <Clock size={12} color="#0F766E" />
+                              <span>{currentLanguage.departureTimeLabel}</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                departureTimeDirtyRef.current = false;
+                                setDepartureTime(getBengaluruCurrentHHMM());
+                              }}
+                              style={{ border: 0, background: 'transparent', padding: 0, fontSize: 10, fontWeight: 700, color: '#0F766E', cursor: 'pointer' }}
+                            >
+                              Now
+                            </button>
+                          </label>
+                          <input
+                            id="desktop-departure-time"
+                            type="time"
+                            value={departureTime}
+                            onChange={(e) => handleDepartureTimeChange(e.target.value)}
+                            aria-label="Depart at or after time"
+                            className="date-input"
+                          />
                         </div>
                       </div>
 
@@ -1569,6 +1798,7 @@ export default function App() {
                     voiceBackendNote={voiceBackendNote}
                     onRetrySpeech={handleRetrySpeech}
                     onMicClick={handleMicClick}
+                    onRepeatDestinationMic={origin.trim() ? () => startListening('destination') : undefined}
                     onSpeakGuide={() => speak(currentSpokenSummary, language, true)}
                     onStopSpeaking={stopAudioPlayback}
                     onRunShortcut={handleRunShortcut}

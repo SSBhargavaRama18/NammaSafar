@@ -26,6 +26,7 @@ class PlanRequest(BaseModel):
     destination: Optional[str] = Field(default=None, max_length=120)
     destination_stop_id: Optional[str] = Field(default=None, max_length=120)
     service_date: Optional[str] = Field(default=None, max_length=20)
+    departure_time: Optional[str] = Field(default=None, max_length=20)
 
 
 class RecoveryRequest(BaseModel):
@@ -36,6 +37,7 @@ class RecoveryRequest(BaseModel):
     destination: Optional[str] = Field(default=None, max_length=120)
     destination_stop_id: Optional[str] = Field(default=None, max_length=120)
     service_date: Optional[str] = Field(default=None, max_length=20)
+    departure_time: Optional[str] = Field(default=None, max_length=20)
 
 
 class KannadaTtsRequest(BaseModel):
@@ -114,6 +116,7 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
                 origin_stop_id=request.origin_stop_id,
                 destination_stop_id=request.destination_stop_id,
                 service_date=request.service_date,
+                departure_time=request.departure_time,
                 is_recovery=False,
             )
         except PlannerError as exc:
@@ -135,6 +138,7 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
                 origin_stop_id=request.current_stop_id or request.origin_stop_id,
                 destination_stop_id=request.destination_stop_id,
                 service_date=request.service_date,
+                departure_time=request.departure_time,
                 is_recovery=True,
             )
             result["current_stop"] = result["origin"]

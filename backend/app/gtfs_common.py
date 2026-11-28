@@ -80,6 +80,8 @@ STOP_ALIASES: dict[str, str] = {
     "banashankari": "Banashankari Bus Station",
     "बनाशंकरी": "Banashankari Bus Station",
     "बनशंकरी": "Banashankari Bus Station",
+    "बनसंकरी": "Banashankari Bus Station",
+    "वनशंकरी": "Banashankari Bus Station",
     "ಬನಶಂಕರಿ": "Banashankari Bus Station",
     "shivajinagar": "Shivajinagara Bus Station",
     "शिवाजीनगर": "Shivajinagara Bus Station",
@@ -146,6 +148,8 @@ _WORD_EQUIVALENTS: dict[str, str] = {
     "jpnagar": "jp nagara",
     "dwarka": "dwaraka",
     "mansa": "manasa",
+    "vanashankari": "banashankari",
+    "banasankari": "banashankari",
 }
 
 
@@ -199,10 +203,18 @@ _INDIC_LOANWORDS: dict[str, str] = {
     "आर्": "r",
     "आरआर": "rr",
     "राजराजेश्वरी": "rajarajeshwari",
+    "राजा": "raja",
+    "राज": "raj",
+    "राजेश्वरी": "rajeshwari",
     "द्वारका": "dwaraka",
     "मनसा": "manasa",
     "पेट्रोल": "petrol",
     "बंक": "bunk",
+    "पंप": "bunk",
+    "मेडिकल": "medical",
+    "मंदिर": "temple",
+    "हिल्स": "hills",
+    "रिसॉर्ट": "resort",
     "एयरपोर्ट": "airport",
     "बीटीएम": "btm",
     "एचएसआर": "hsr",
@@ -339,11 +351,18 @@ def _transliterate_indic_word(
     return result
 
 
+_MIXED_ASCII_INDIC_RE = re.compile(r"([a-z0-9])([\u0900-\u097f\u0c80-\u0cff])|([\u0900-\u097f\u0c80-\u0cff])([a-z0-9])")
+
+
 def indic_to_latin(text: str) -> str:
     """Transliterate Devanagari or Kannada stop query text into normalized Latin search form."""
     norm = normalize_text(text)
     if not norm:
         return ""
+    norm = _MIXED_ASCII_INDIC_RE.sub(
+        lambda m: f"{m.group(1)} {m.group(2)}" if m.group(1) else f"{m.group(3)} {m.group(4)}",
+        norm,
+    )
     words_out: list[str] = []
     for word in norm.split():
         if _DEVANAGARI_RE.search(word):
@@ -367,7 +386,42 @@ def _strip_indic_case_suffix(norm_query: str) -> str:
     for sfx in ("ಯಿಂದ", "ನಿಂದ", "ದಿಂದ", "ಲ್ಲಿ", "ನಲ್ಲಿ", "ಗೆ", "ಕ್ಕೆ", "ವರೆಗೆ", "ತನಕ"):
         if cleaned.endswith(sfx) and len(cleaned) > len(sfx) + 1:
             return cleaned[: -len(sfx)].strip()
+    tokens = cleaned.split()
+    if len(tokens) >= 2 and tokens[-1] in ("से", "तक", "को", "में", "पर"):
+        return " ".join(tokens[:-1]).strip()
     return cleaned
+
+
+RR_LOCALITY_VARIANTS = frozenset(
+    {
+        "rr nagar",
+        "rr nagara",
+        "r r nagar",
+        "r r nagara",
+        "rajarajeshwari nagar",
+        "rajarajeshwari nagara",
+        "raja rajeshwari nagar",
+        "raja rajeshwari nagara",
+        "raj rajeshwari nagar",
+        "raj rajeshwari nagara",
+        "rajeshwari nagar",
+        "rajeshwari nagara",
+        "rajeshwarinagar",
+        "rajeshwarinagara",
+        "rajrajeshwari nagar",
+        "rajrajeshwari nagara",
+    }
+)
+
+
+def is_rr_locality_query(raw_query: str) -> bool:
+    """Return True when the query is a locality-level request for RR / Rajarajeshwari Nagar."""
+    norm = normalize_text(raw_query)
+    if not norm:
+        return False
+    latin = indic_to_latin(_strip_indic_case_suffix(norm))
+    collapsed = re.sub(r"\b([a-z])\s+([a-z])\b", r"\1\2", latin)
+    return latin in RR_LOCALITY_VARIANTS or collapsed in RR_LOCALITY_VARIANTS
 
 
 def expand_query_variants(raw_query: str) -> list[str]:
@@ -403,8 +457,23 @@ def expand_query_variants(raw_query: str) -> list[str]:
             add(collapsed)
             if collapsed.endswith("nagar") or " nagar " in f" {collapsed} ":
                 add(collapsed.replace("nagar", "nagara"))
-        if any(p in collapsed for p in ("rajarajeshwari nagar", "rajarajeshwari nagara", "rajrajeshwari nagar", "rajrajeshwari nagara")):
+        if any(
+            p in collapsed
+            for p in (
+                "rajarajeshwari nagar",
+                "rajarajeshwari nagara",
+                "rajrajeshwari nagar",
+                "rajrajeshwari nagara",
+                "raja rajeshwari nagar",
+                "raja rajeshwari nagara",
+                "raj rajeshwari nagar",
+                "raj rajeshwari nagara",
+                "rajeshwari nagar",
+                "rajeshwari nagara",
+            )
+        ):
             add("rajarajeshwari")
+            add("rajeshwarinagara")
             add("rr nagara")
             add("rr nagar")
 
@@ -483,6 +552,30 @@ def parse_gtfs_time_seconds(value: Optional[str]) -> Optional[int]:
     if hours < 0 or not (0 <= minutes < 60) or not (0 <= seconds < 60):
         raise ValueError(f"Out-of-range GTFS time value: {value!r}")
     return hours * 3600 + minutes * 60 + seconds
+
+
+def parse_departure_time_seconds(value: str) -> tuple[int, str]:
+    """Parse commuter departure time (HH:MM or HH:MM:SS) into (seconds_since_midnight, HH:MM)."""
+    raw = value.strip()
+    parts = raw.split(":")
+    if len(parts) not in (2, 3) or any(not p.isdigit() for p in parts):
+        raise ValueError(f"Invalid departure_time '{value}'. Expected HH:MM or HH:MM:SS (24-hour).")
+    hours = int(parts[0])
+    minutes = int(parts[1])
+    seconds = int(parts[2]) if len(parts) == 3 else 0
+    if not (0 <= hours <= 35) or not (0 <= minutes < 60) or not (0 <= seconds < 60):
+        raise ValueError(f"Out-of-range departure_time '{value}'. Expected valid 24-hour time.")
+    total_sec = hours * 3600 + minutes * 60 + seconds
+    return total_sec, f"{hours:02d}:{minutes:02d}"
+
+
+def format_seconds_hhmm(seconds: Optional[int]) -> Optional[str]:
+    """Format seconds since service midnight as HH:MM (preserving >= 24:00 for after-midnight trips)."""
+    if seconds is None:
+        return None
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    return f"{hours:02d}:{minutes:02d}"
 
 
 def parse_service_date(value: str) -> str:

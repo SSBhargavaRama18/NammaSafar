@@ -128,35 +128,48 @@ function cleanSpokenSegment(value: string) {
 
 function stripLeadingOriginIntent(value: string) {
   return value
-    .replace(/^(?:i want to go from|i need a bus from|take me from|bus from|go from|starting from|from|मैं|मुझे|ನಾನು|ನನಗೆ)\s+/i, '')
+    .replace(/^(?:i want to go from|i need a bus from|take me from|bus from|go from|starting from|from|मैं|मुझे|मुझे तो|मैं तो|ನಾನು|ನನಗೆ)\s+/iu, '')
     .trim();
+}
+
+function stripTrailingHindiIntent(value: string): string {
+  let cur = cleanSpokenSegment(value);
+  for (;;) {
+    const next = cur
+      .replace(
+        /(?:\s+(?:के\s+लिए\s+(?:बस|bus)|के\s+लिए|(?:बस|bus)\s+(?:बताइए|बताओ)|जाना\s+चाहता\s+हूँ|जाना\s+चाहता\s+हूं|जाना\s+चाहती\s+हूँ|जाना\s+चाहती\s+हूं|जाना\s+चाहते\s+हैं|जाना\s+है|जाना|पहुँचना\s+है|पहुंचना\s+है|चलना\s+है|तक|बस|please|jaana\s+hai|jana\s+hai|tak))+$/iu,
+        '',
+      )
+      .trim();
+    if (next === cur) break;
+    cur = cleanSpokenSegment(next);
+  }
+  return cur;
 }
 
 export function extractPlacesFromTranscript(transcript: string): { origin: string; destination: string } | null {
   const cleaned = cleanSpokenSegment(transcript);
   if (!cleaned) return null;
 
-  // English / Hinglish in spoken order: "(from) X to|towards|till|tak Y"
-  const preparedEn = stripLeadingOriginIntent(cleaned);
-  const enMatch = preparedEn.match(
-    /^(.+?)\s+(?:to|towards|till|until|tak|तक)\s+(.+?)(?:\s+(?:please|bus route|bus|route|jaana hai|jana hai|जाना है))?$/i,
-  );
-  if (enMatch) {
-    const origin = cleanSpokenSegment(stripLeadingOriginIntent(enMatch[1]));
-    const destination = cleanSpokenSegment(enMatch[2]);
+  // Hindi / Hinglish in spoken order: "(मुझे/मैं/mujhe) X से|se Y (तक/जाना है/...)"
+  const hiCleaned = cleaned
+    .replace(/^(?:(?:मुझे|मैं|हमें|हमको|कृपया|प्लीज़|mujhe|main|mein|humein|please)\s+)+/iu, '')
+    .trim();
+  const hiMatch = hiCleaned.match(/^(.+?)\s+(?:से|se)\s+(.+)$/iu);
+  if (hiMatch) {
+    const origin = cleanSpokenSegment(hiMatch[1]);
+    const destination = stripTrailingHindiIntent(hiMatch[2]);
     if (origin && destination) return { origin, destination };
   }
 
-  // Hindi / Hinglish in spoken order: "(मुझे/मैं/mujhe) X से|se Y (तक/जाना है/jana hai/...)"
-  const hiCleaned = cleaned
-    .replace(/^(?:(?:मुझे|मैं|हमें|हमको|कृपया|प्लीज़|mujhe|main|mein|humein|please)\s+)+/i, '')
-    .trim();
-  const hiMatch = hiCleaned.match(
-    /^(.+?)\s+(?:से|se)\s+(.+?)(?:\s+(?:तक|tak|जाना चाहता हूँ|जाना चाहती हूँ|जाना चाहते हैं|जाना है|जाना|पहुँचना है|के लिए बस|के लिए|बस बताइए|बस|jaana hai|jana hai|please))?$/i,
+  // English / mixed script in spoken order: "(from) X to|towards|till|tak Y"
+  const preparedEn = stripLeadingOriginIntent(cleaned);
+  const enMatch = preparedEn.match(
+    /^(.+?)\s+(?:to|towards|till|until|tak|तक)\s+(.+?)(?:\s+(?:please|bus route|bus|route|jaana hai|jana hai|जाना है|जाना चाहता हूँ|जाना चाहता हूं|जाना चाहती हूँ|जाना चाहती हूं))?$/iu,
   );
-  if (hiMatch) {
-    const origin = cleanSpokenSegment(hiMatch[1]);
-    const destination = cleanSpokenSegment(hiMatch[2]);
+  if (enMatch) {
+    const origin = cleanSpokenSegment(stripLeadingOriginIntent(enMatch[1]));
+    const destination = stripTrailingHindiIntent(cleanSpokenSegment(enMatch[2]));
     if (origin && destination) return { origin, destination };
   }
 
@@ -181,9 +194,9 @@ export function extractPlacesFromTranscript(transcript: string): { origin: strin
 export function extractSingleDestinationPhrase(transcript: string): string {
   const cleaned = cleanSpokenSegment(transcript)
     .replace(/^(?:i want to go to|take me to|go to|bus to|towards|to)\s+/i, '')
-    .replace(/^(?:(?:मुझे|मैं|हमें|कृपया|ನಾನು|ನನಗೆ|ದಯವಿಟ್ಟು)\s+)+/u, '')
-    .replace(/\s+(?:please|jaana hai|jana hai|जाना चाहता हूँ|जाना चाहती हूँ|जाना है|जाना|तक|के लिए बस|के लिए|बस|ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಬಸ್ ಬೇಕು|ಬಸ್)$/iu, '');
-  const withKnDative = cleaned
+    .replace(/^(?:(?:मुझे|मैं|हमें|कृपया|ನಾನು|ನನಗೆ|ದಯವಿಟ್ಟು)\s+)+/u, '');
+  const withoutHi = stripTrailingHindiIntent(cleaned);
+  const withKnDative = withoutHi
     .replace(/\s+(?:ಗೆ|ಕ್ಕೆ|ಇಗೆ|ವರೆಗೆ|ತನಕ)$/u, '')
     .replace(/(?:\u200c?(?:ಕ್ಕೆ|ವರೆಗೆ|ತನಕ))$/u, '');
   if (/(?:ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಬಸ್)/u.test(transcript)) {
@@ -196,20 +209,42 @@ export function extractRecoveryStopPhrase(transcript: string): string {
   return cleanSpokenSegment(
     cleanSpokenSegment(transcript)
       .replace(/^(?:(?:i am at|i'm at|currently at|at|मैं|मुझे|अभी|अब|ನಾನು|ನನಗೆ|ಈಗ)\s+)+/iu, '')
-      .replace(/\s+(?:पर हूँ|में हूँ|स्टॉप पर हूँ|हूँ|ನಲ್ಲಿ ಇದ್ದೇನೆ|ಅಲ್ಲಿ ಇದ್ದೇನೆ|ಇದ್ದೇನೆ)$/u, '')
+      .replace(/\s+(?:पर हूँ|पर हूं|में हूँ|में हूं|स्टॉप पर हूँ|स्टॉप पर हूं|हूँ|हूं|ನಲ್ಲಿ ಇದ್ದೇನೆ|ಅಲ್ಲಿ ಇದ್ದೇನೆ|ಇದ್ದೇನೆ)$/u, '')
       .replace(/(?:\u200c?(?:ನಲ್ಲಿ|ಲ್ಲಿ))$/u, ''),
   );
 }
 
 const HINDI_CONFUSABLE_NAGAR_RE = /(द्वारका\s*नगर|द्वारिका\s*नगर|dwarka\s*nagar|dwaraka\s*nagara|मनसा\s*नगर|मानसा\s*नगर|mansa\s*nagar|manasa\s*nagara)/i;
-const RR_NAGAR_ALT_RE = /(आर\.?\s*आर\.?\s*नगर|आरआर\s*नगर|राजराजेश्वरी|\br\.?\s*r\.?\s*nagara?\b|\brr\s*nagara?\b)/i;
+const RR_NAGAR_ALT_RE =
+  /(आर\.?\s*आर\.?\s*नगर|आरआर\s*नगर|आर\s*आर\b|आरआर\b|राजराजेश्वरी|राजा\s*राजेश्वरी|\br\.?\s*r\.?\s*nagara?\b|\brr\s*nagara?\b|r\.?\s*r\.?\s*नगर|rr\s*नगर|आर\.?\s*आर\.?\s*nagar)/i;
 
 export type HindiConfusableAnalysis = {
   field: 'origin' | 'destination' | 'single';
   heardPhrase: string;
   rrQuery: string;
   hasRrAlternative: boolean;
+  competingPhrases: string[];
 };
+
+function normalizeAlternativePhraseCompare(phrase: string): string {
+  return phrase
+    .toLowerCase()
+    .replace(/[.।,!?]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractPhraseForField(
+  transcript: string,
+  field: 'origin' | 'destination' | 'single',
+  recoveryMode: boolean,
+): string {
+  const pair = extractPlacesFromTranscript(transcript);
+  if (pair) {
+    return field === 'origin' ? pair.origin : pair.destination;
+  }
+  return recoveryMode ? extractRecoveryStopPhrase(transcript) : extractSingleDestinationPhrase(transcript);
+}
 
 export function analyzeHindiConfusableSpeech(
   primaryTranscript: string,
@@ -219,38 +254,87 @@ export function analyzeHindiConfusableSpeech(
   singlePhrase: string,
   recoveryMode: boolean,
 ): HindiConfusableAnalysis | null {
-  const hasRrAlternative = Boolean(
-    alternatives?.some((alt, idx) => idx > 0 && RR_NAGAR_ALT_RE.test(alt.transcript || '')),
-  );
-  if (!hasRrAlternative && confidence >= 0.85) {
+  const alts = alternatives || [];
+  const hasRrAlternative = alts.some((alt, idx) => idx > 0 && RR_NAGAR_ALT_RE.test(alt.transcript || ''));
+
+  const targetField: 'origin' | 'destination' | 'single' = parsedPlaces
+    ? HINDI_CONFUSABLE_NAGAR_RE.test(parsedPlaces.origin)
+      ? 'origin'
+      : 'destination'
+    : recoveryMode
+      ? 'origin'
+      : 'single';
+
+  const primaryPhrase = parsedPlaces
+    ? targetField === 'origin'
+      ? parsedPlaces.origin
+      : parsedPlaces.destination
+    : cleanSpokenSegment(singlePhrase || primaryTranscript);
+
+  const primaryNorm = normalizeAlternativePhraseCompare(primaryPhrase);
+  const competing: string[] = [];
+  const seenComp = new Set<string>([primaryNorm]);
+
+  for (let i = 1; i < alts.length; i += 1) {
+    const rawAlt = cleanSpokenSegment(alts[i]?.transcript || '');
+    if (!rawAlt) continue;
+    const extracted = extractPhraseForField(rawAlt, targetField, recoveryMode);
+    const cand = cleanSpokenSegment(extracted || rawAlt);
+    const norm = normalizeAlternativePhraseCompare(cand);
+    if (!cand || seenComp.has(norm)) continue;
+    seenComp.add(norm);
+    competing.push(cand);
+  }
+
+  const hasCompetingAlternatives = competing.length > 0;
+  // Preserve genuine high-confidence Dwarka Nagar / Mansa Nagar requests when no competing alternatives exist.
+  if (!hasRrAlternative && !hasCompetingAlternatives && confidence >= 0.85) {
     return null;
   }
 
   if (parsedPlaces) {
     if (HINDI_CONFUSABLE_NAGAR_RE.test(parsedPlaces.destination)) {
+      const rrChoice = competing.find((c) => RR_NAGAR_ALT_RE.test(c)) || 'आर आर नगर';
       return {
         field: 'destination',
         heardPhrase: parsedPlaces.destination,
-        rrQuery: 'आर आर नगर',
+        rrQuery: rrChoice,
         hasRrAlternative,
+        competingPhrases: competing,
       };
     }
     if (HINDI_CONFUSABLE_NAGAR_RE.test(parsedPlaces.origin)) {
+      const rrChoice = competing.find((c) => RR_NAGAR_ALT_RE.test(c)) || 'आर आर नगर';
       return {
         field: 'origin',
         heardPhrase: parsedPlaces.origin,
-        rrQuery: 'आर आर नगर',
+        rrQuery: rrChoice,
         hasRrAlternative,
+        competingPhrases: competing,
       };
     }
   }
 
   if (HINDI_CONFUSABLE_NAGAR_RE.test(singlePhrase || primaryTranscript)) {
+    const rrChoice = competing.find((c) => RR_NAGAR_ALT_RE.test(c)) || 'आर आर नगर';
     return {
       field: recoveryMode ? 'origin' : 'single',
       heardPhrase: singlePhrase || primaryTranscript,
-      rrQuery: 'आर आर नगर',
+      rrQuery: rrChoice,
       hasRrAlternative,
+      competingPhrases: competing,
+    };
+  }
+
+  // General Hindi competing-alternatives case (e.g. "आर आर नगर" vs "आरा नगर" / "द्वारका नगर" in alternatives).
+  if (hasCompetingAlternatives && primaryPhrase) {
+    const altRr = competing.find((c) => RR_NAGAR_ALT_RE.test(c));
+    return {
+      field: targetField,
+      heardPhrase: primaryPhrase,
+      rrQuery: altRr || competing[0],
+      hasRrAlternative: Boolean(altRr) || RR_NAGAR_ALT_RE.test(primaryPhrase),
+      competingPhrases: competing,
     };
   }
 
@@ -336,6 +420,33 @@ export function formatSpokenFare(fare: RouteFare | undefined, language: Language
     return remaining
       ? `Estimated remaining fare is ${fare.total_display}.`
       : `Estimated fare is ${fare.total_display}.`;
+  }
+  if (fare?.status === 'partial' && fare.legs?.length) {
+    if (language === 'hi-IN') {
+      const parts = fare.legs.map((leg) =>
+        leg.status === 'priced' && leg.amount_display
+          ? `बस ${leg.bus_number} ${leg.amount_display}`
+          : `बस ${leg.bus_number} का किराया अज्ञात`,
+      );
+      return `${parts.join(', ')}, कुल किराया उपलब्ध नहीं है।`;
+    }
+    if (language === 'kn-IN') {
+      const parts = fare.legs.map((leg) => {
+        const bKn = formatBusNumberForKannadaSpeech(leg.bus_number);
+        if (leg.status === 'priced' && leg.amount_paise != null) {
+          const rs = Math.floor(leg.amount_paise / 100);
+          return `ಬಸ್ ${bKn} ದರ ${rs} ರೂಪಾಯಿ`;
+        }
+        return `ಬಸ್ ${bKn} ದರ ಲಭ್ಯವಿಲ್ಲ`;
+      });
+      return `${parts.join(', ')}, ಒಟ್ಟು ದರ ಲಭ್ಯವಿಲ್ಲ.`;
+    }
+    const parts = fare.legs.map((leg) =>
+      leg.status === 'priced' && leg.amount_display
+        ? `Bus ${leg.bus_number} ${leg.amount_display}`
+        : `Bus ${leg.bus_number} fare unknown`,
+    );
+    return `${parts.join(', ')}, total unavailable.`;
   }
   if (language === 'hi-IN') return 'किराया उपलब्ध नहीं है।';
   if (language === 'kn-IN') return 'ದರದ ಮಾಹಿತಿ ಲಭ್ಯವಿಲ್ಲ.';

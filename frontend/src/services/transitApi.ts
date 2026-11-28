@@ -31,6 +31,7 @@ export type PlanOrRecoverParams = {
   destination: string;
   destinationStopId: string | null;
   serviceDate?: string;
+  departureTime?: string;
   isRecovery: boolean;
 };
 
@@ -42,6 +43,7 @@ export async function fetchPlanOrRecover(params: PlanOrRecoverParams): Promise<P
         destination: params.destination,
         destination_stop_id: params.destinationStopId,
         service_date: params.serviceDate || undefined,
+        departure_time: params.departureTime || undefined,
       }
     : {
         origin: params.origin,
@@ -49,6 +51,7 @@ export async function fetchPlanOrRecover(params: PlanOrRecoverParams): Promise<P
         destination: params.destination,
         destination_stop_id: params.destinationStopId,
         service_date: params.serviceDate || undefined,
+        departure_time: params.departureTime || undefined,
       };
 
   let response: Response;

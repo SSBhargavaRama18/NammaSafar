@@ -2,6 +2,16 @@ export type Language = 'en-IN' | 'hi-IN' | 'kn-IN';
 
 export type VoiceState = 'idle' | 'listening' | 'parsing' | 'speaking';
 
+export type DirectRouteHint = {
+  bus_number: string;
+  headsign?: string | null;
+  departure_time?: string | null;
+  arrival_time?: string | null;
+  departures_on_date?: number;
+  departures_from_time?: number;
+  fare_display?: string | null;
+};
+
 export type StopCandidate = {
   stop_id: string;
   display_name: string;
@@ -18,6 +28,10 @@ export type StopCandidate = {
   sample_routes: string[];
   sample_headsigns: string[];
   duplicate_name_count?: number;
+  direct_routes_to_peer?: DirectRouteHint[];
+  has_direct_to_peer?: boolean;
+  has_any_direct_to_peer?: boolean;
+  platform_hint?: string | null;
 };
 
 export type SegmentEndpoint = {
@@ -46,7 +60,13 @@ export type RouteSegment = {
   stop_count?: number;
   sample_departure_time?: string | null;
   sample_arrival_time?: string | null;
+  sample_departure_sec?: number | null;
+  sample_arrival_sec?: number | null;
+  ride_minutes?: number | null;
   departures_on_date?: number;
+  departures_from_time?: number;
+  depart_after_time?: string | null;
+  trip_frequency_label?: string | null;
 };
 
 export type TransferDetails = {
@@ -57,6 +77,9 @@ export type TransferDetails = {
   to_stop_name: string;
   to_stop_kn?: string;
   min_transfer_time: number;
+  scheduled_wait_minutes?: number | null;
+  scheduled_wait_sec?: number | null;
+  walk_meters?: number | null;
   same_stop: boolean;
 };
 
@@ -66,12 +89,18 @@ export type NearbyAlternative = {
   origin_walk_meters: number;
   destination_walk_meters: number;
   total_walk_meters: number;
+  walk_minutes?: number;
+  walk_verified?: boolean;
   changed_side: 'origin' | 'destination' | 'both';
   relation: 'opposite_platform' | 'same_station' | 'nearby_stop';
   best_transfer_count: number;
   best_route_label: string;
   best_stop_count: number;
   best_fare_display?: string | null;
+  best_departure_time?: string | null;
+  best_arrival_time?: string | null;
+  best_scheduled_duration_minutes?: number | null;
+  best_departures_on_date?: number | null;
   note: string;
 };
 
@@ -89,6 +118,9 @@ export type FareLeg = {
   amount_display: string | null;
   currency: string;
   fare_id: string | null;
+  is_estimate?: boolean;
+  fare_stages?: number | null;
+  estimated_km?: number | null;
   source: string | null;
   reason?: string | null;
 };
@@ -100,9 +132,12 @@ export type RouteFare = {
   total_paise: number | null;
   total_rupees: number | null;
   total_display: string | null;
+  breakdown_display?: string | null;
   label: string;
   basis: string;
   matched_fare_ids: string[];
+  is_estimate?: boolean;
+  source?: string | null;
   is_recovery_remaining?: boolean;
   legs: FareLeg[];
 };
@@ -121,6 +156,17 @@ export type RouteOption = {
   transfers?: TransferDetails[];
   stop_count: number;
   service_date?: string;
+  departure_time?: string | null;
+  arrival_time?: string | null;
+  departure_sec?: number;
+  arrival_sec?: number;
+  depart_after_time?: string | null;
+  pre_board_wait_minutes?: number;
+  ride_minutes?: number;
+  transfer_wait_minutes?: number;
+  scheduled_duration_minutes?: number;
+  total_elapsed_from_search_minutes?: number;
+  walk_meters?: number;
   fare?: RouteFare;
 };
 
@@ -130,6 +176,7 @@ export type PlanResponse = {
   origin_stop?: StopCandidate;
   destination_stop?: StopCandidate;
   service_date?: string;
+  departure_time?: string;
   routes: RouteOption[];
   nearby_alternatives?: NearbyAlternative[];
   mode?: string;
@@ -196,6 +243,8 @@ export type AmbiguousDetail = {
   resolved_destination?: StopCandidate | null;
   origin_candidates?: StopCandidate[];
   destination_candidates?: StopCandidate[];
+  service_date?: string | null;
+  departure_time?: string | null;
 };
 
 export type SpeechRecognitionResultLike = { transcript: string; confidence?: number };
@@ -292,6 +341,8 @@ export type LanguageConfig = {
   startingPoint: string;
   currentStopLabel: string;
   destinationPoint: string;
+  serviceDateLabel: string;
+  departureTimeLabel: string;
   findRouteCta: string;
   findRecoveryCta: string;
   resetBtn: string;
@@ -335,6 +386,8 @@ export const LANGS: LanguageConfig[] = [
     startingPoint: 'STARTING POINT',
     currentStopLabel: 'CURRENT STOP',
     destinationPoint: 'DESTINATION',
+    serviceDateLabel: 'SERVICE DATE',
+    departureTimeLabel: 'DEPART AT OR AFTER',
     findRouteCta: 'Find my bus route',
     findRecoveryCta: 'Find recovery route',
     resetBtn: 'Reset',
@@ -376,6 +429,8 @@ export const LANGS: LanguageConfig[] = [
     startingPoint: 'शुरुआती बस स्टॉप',
     currentStopLabel: 'मौजूदा स्टॉप',
     destinationPoint: 'मंज़िल स्टॉप',
+    serviceDateLabel: 'यात्रा की तारीख',
+    departureTimeLabel: 'प्रस्थान समय (या उसके बाद)',
     findRouteCta: 'मेरा बस रूट खोजें',
     findRecoveryCta: 'नया मार्ग खोजें',
     resetBtn: 'रीसेट',
@@ -417,6 +472,8 @@ export const LANGS: LanguageConfig[] = [
     startingPoint: 'ಪ್ರಾರಂಭದ ನಿಲ್ದಾಣ',
     currentStopLabel: 'ಪ್ರಸ್ತುತ ನಿಲ್ದಾಣ',
     destinationPoint: 'ತಲುಪಬೇಕಾದ ನಿಲ್ದಾಣ',
+    serviceDateLabel: 'ಪ್ರಯಾಣದ ದಿನಾಂಕ',
+    departureTimeLabel: 'ಹೊರಡುವ ಸಮಯ (ನಂತರ)',
     findRouteCta: 'ನನ್ನ ಬಸ್ ಮಾರ್ಗ ಹುಡುಕಿ',
     findRecoveryCta: 'ಪುನರಾರಂಭ ಮಾರ್ಗ ಹುಡುಕಿ',
     resetBtn: 'Reset',

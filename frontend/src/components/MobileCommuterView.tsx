@@ -8,6 +8,7 @@ import {
   Calendar,
   ChevronRight,
   CircleHelp,
+  Clock,
   Footprints,
   Info,
   MapPin,
@@ -33,9 +34,12 @@ import {
 } from '../types/transit';
 import {
   formatApproximateWalk,
-  formatShortTime,
+  formatDisplayTime,
   formatStopMeta,
   getFareHeadline,
+  getFareSummaryDetails,
+  getRouteTimingSummary,
+  getSegmentFrequencyLabel,
   getServiceTierInfo,
   getTransferFareBreakdown,
 } from '../utils/routeAdapter';
@@ -55,6 +59,8 @@ interface MobileCommuterViewProps {
   destinationStopId: string | null;
   serviceDate: string;
   onServiceDateChange: (val: string) => void;
+  departureTime: string;
+  onDepartureTimeChange: (val: string) => void;
   originFocused: boolean;
   destFocused: boolean;
   onOriginFocus: (v: boolean) => void;
@@ -104,6 +110,7 @@ interface MobileCommuterViewProps {
   onToggleVoiceEnabled: () => void;
   spokenScript: string;
   onMicClick: () => void;
+  onRepeatDestinationMic?: () => void;
   onSpeakGuide: () => void;
   onStopSpeaking: () => void;
   onRunShortcut: (sc: VoiceDemoShortcut) => void;
@@ -122,6 +129,8 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
   destinationStopId,
   serviceDate,
   onServiceDateChange,
+  departureTime,
+  onDepartureTimeChange,
   originFocused,
   destFocused,
   onOriginFocus,
@@ -170,6 +179,7 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
   onToggleVoiceEnabled,
   spokenScript,
   onMicClick,
+  onRepeatDestinationMic,
   onSpeakGuide,
   onStopSpeaking,
   onRunShortcut,
@@ -301,6 +311,16 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                   style={{ width: '100%', border: 0, outline: 0, background: 'transparent', fontSize: 13, fontWeight: 600, minWidth: 0 }}
                 />
                 {destinationStopId && <span className="selected-id-pill" style={{ fontSize: 9, padding: '2px 6px' }}>ID</span>}
+                {onRepeatDestinationMic && (
+                  <button
+                    type="button"
+                    onClick={onRepeatDestinationMic}
+                    aria-label="Speak destination only"
+                    style={{ border: 0, background: 'transparent', padding: 2, color: '#E05A2B', display: 'grid', placeItems: 'center', cursor: 'pointer', flexShrink: 0 }}
+                  >
+                    <Mic size={14} />
+                  </button>
+                )}
               </div>
 
               {destFocused && !destinationStopId && destSuggestions.length > 0 && (
@@ -344,8 +364,8 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
           </button>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5, borderRadius: 9, border: '1px solid #E6E2D8', background: '#FFFFFF', padding: '6px 9px', flex: '0 1 150px' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 7 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, borderRadius: 9, border: '1px solid #E6E2D8', background: '#FFFFFF', padding: '6px 8px', flex: '1 1 135px' }}>
             <Calendar size={13} color="#E05A2B" />
             <input
               type="date"
@@ -356,35 +376,48 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
             />
           </div>
 
-          <button
-            type="button"
-            disabled={loading || (!origin.trim() && !originStopId) || (!destination.trim() && !destinationStopId)}
-            onClick={onFindRoute}
-            className="cta-terracotta"
-            style={{ flex: 1, padding: '8px 12px', fontSize: 12.5, minHeight: 36 }}
-          >
-            <span>{loading ? 'Finding…' : recoveryMode ? 'Find recovery' : 'Find route'}</span>
-            <ArrowRight size={14} />
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, borderRadius: 9, border: '1px solid #E6E2D8', background: '#FFFFFF', padding: '6px 8px', flex: '1 1 105px' }}>
+            <Clock size={13} color="#0F766E" />
+            <input
+              type="time"
+              value={departureTime}
+              onChange={(e) => onDepartureTimeChange(e.target.value)}
+              aria-label="Mobile depart at or after time"
+              style={{ border: 0, outline: 0, background: 'transparent', fontSize: 11, fontFamily: 'var(--font-mono)', fontWeight: 600, width: '100%' }}
+            />
+          </div>
 
-          <button
-            type="button"
-            onClick={onReset}
-            aria-label="Reset journey"
-            style={{
-              width: 34,
-              height: 34,
-              borderRadius: 9,
-              border: '1px solid #E6E2D8',
-              background: '#FFFFFF',
-              display: 'grid',
-              placeItems: 'center',
-              cursor: 'pointer',
-              flexShrink: 0,
-            }}
-          >
-            <RotateCcw size={14} color="#4A5056" />
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flex: '1 1 160px' }}>
+            <button
+              type="button"
+              disabled={loading || (!origin.trim() && !originStopId) || (!destination.trim() && !destinationStopId)}
+              onClick={onFindRoute}
+              className="cta-terracotta"
+              style={{ flex: 1, padding: '8px 12px', fontSize: 12.5, minHeight: 36 }}
+            >
+              <span>{loading ? 'Finding…' : recoveryMode ? 'Find recovery' : 'Find route'}</span>
+              <ArrowRight size={14} />
+            </button>
+
+            <button
+              type="button"
+              onClick={onReset}
+              aria-label="Reset journey"
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 9,
+                border: '1px solid #E6E2D8',
+                background: '#FFFFFF',
+                display: 'grid',
+                placeItems: 'center',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              <RotateCcw size={14} color="#4A5056" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -418,6 +451,16 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                 >
                   {hindiChoicePrompt.rrLabel}
                 </button>
+                {onRepeatDestinationMic && origin.trim() && (
+                  <button
+                    type="button"
+                    onClick={onRepeatDestinationMic}
+                    className="notice-action-btn"
+                    style={{ background: '#0F766E' }}
+                  >
+                    {language === 'hi-IN' ? 'मंज़िल फिर बोलें' : 'Repeat destination'}
+                  </button>
+                )}
               </div>
             )}
             {pendingConfirm && !hindiChoicePrompt && (
@@ -441,9 +484,19 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
         )}
 
         {error && (
-          <div className="error-banner">
+          <div className="error-banner" style={{ alignItems: 'center', flexWrap: 'wrap' }}>
             <AlertCircle size={15} />
-            <span>{error}</span>
+            <span style={{ flex: 1 }}>{error}</span>
+            {onRepeatDestinationMic && origin.trim() && (
+              <button
+                type="button"
+                onClick={onRepeatDestinationMic}
+                className="notice-action-btn"
+                style={{ background: '#0F766E' }}
+              >
+                {language === 'hi-IN' ? 'मंज़िल फिर बोलें' : 'Repeat dest'}
+              </button>
+            )}
           </div>
         )}
 
@@ -489,69 +542,112 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
               <>
                 {/* Option Switcher */}
                 <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 2 }}>
-                  {routes.map((route, idx) => (
-                    <button
-                      key={route.id}
-                      type="button"
-                      onClick={() => onSelectRoute(idx)}
-                      style={{
-                        flex: '1 0 130px',
-                        borderRadius: 11,
-                        border: idx === selectedRoute ? '1.5px solid #0F766E' : '1px solid #E6E2D8',
-                        background: idx === selectedRoute ? '#FFFFFF' : '#EFECE6',
-                        padding: '8px 10px',
-                        textAlign: 'left',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <div className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: route.transfer_count > 0 ? '#D97706' : '#0F766E' }}>
-                        {route.transfer_count === 0
-                          ? 'Direct'
-                          : `${route.transfer_count} ${route.transfer_count === 1 ? 'change' : 'changes'}`} · {route.stop_count} stops
-                      </div>
-                      <div style={{ fontSize: 12.5, fontWeight: 700, color: '#111315', marginTop: 2 }}>
-                        {route.label} · {route.fare?.total_display || 'N/A'}
-                      </div>
-                    </button>
-                  ))}
+                  {routes.map((route, idx) => {
+                    const cardTiming = getRouteTimingSummary(route);
+                    const fareInfo = getFareSummaryDetails(route.fare, recoveryMode);
+                    return (
+                      <button
+                        key={route.id}
+                        type="button"
+                        onClick={() => onSelectRoute(idx)}
+                        style={{
+                          flex: '1 0 155px',
+                          borderRadius: 11,
+                          border: idx === selectedRoute ? '1.5px solid #0F766E' : '1px solid #E6E2D8',
+                          background: idx === selectedRoute ? '#FFFFFF' : '#EFECE6',
+                          padding: '8px 10px',
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <div className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: route.transfer_count > 0 ? '#D97706' : '#0F766E' }}>
+                          {route.transfer_count === 0
+                            ? 'Direct'
+                            : `${route.transfer_count} ${route.transfer_count === 1 ? 'change' : 'changes'}`} · {cardTiming.arrivalTime ? `Arr ${cardTiming.arrivalTime}` : `${route.stop_count} stops`}
+                        </div>
+                        <div style={{ fontSize: 12.5, fontWeight: 700, color: '#111315', marginTop: 2 }}>
+                          {route.label} · {route.fare?.total_display || (route.fare?.status === 'partial' ? 'Partial fare' : 'N/A')}
+                        </div>
+                        {(cardTiming.departureTime || cardTiming.arrivalTime) && (
+                          <div className="font-mono-code" style={{ fontSize: 10, color: '#4A5056', marginTop: 2 }}>
+                            {cardTiming.departureTime} → {cardTiming.arrivalTime} · {cardTiming.rideMinutes}m ride
+                            {route.transfer_count > 0 ? ` + ${cardTiming.transferWaitMinutes}m wait` : ''}
+                          </div>
+                        )}
+                        {route.fare?.status === 'partial' && fareInfo.breakdown && (
+                          <div className="font-mono-code" style={{ fontSize: 9.5, color: '#92400E', marginTop: 2 }}>
+                            {fareInfo.breakdown}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {/* High-Contrast Charcoal Boarding Pass */}
-                <div className="mobile-boarding-pass">
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <span className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: '#2DD4BF' }}>
-                      {recoveryMode ? 'RECOVERY BUS' : 'BOARD BUS'} · {legTier.label.toUpperCase()}
-                    </span>
-                    <span className="font-mono-code" style={{ borderRadius: 6, background: 'rgba(255,255,255,0.14)', color: '#FBBF24', padding: '2px 8px', fontSize: 10.5, fontWeight: 700 }}>
-                      {getFareHeadline(activeRoute.fare, recoveryMode)}
-                    </span>
-                  </div>
-
-                  <div style={{ marginTop: 6, display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
-                    <div className="font-mono-code" style={{ fontSize: 25, fontWeight: 700, color: legTier.tone === 'cobalt' ? '#93C5FD' : '#FFFFFF' }}>
-                      {primaryBus}
-                    </div>
-                    {leg1?.sample_departure_time && (
-                      <div className="font-mono-code" style={{ fontSize: 11, color: '#2DD4BF' }}>
-                        Sample {formatShortTime(leg1.sample_departure_time)} · {leg1.departures_on_date ?? 1}/day
+                {(() => {
+                  const activeTiming = getRouteTimingSummary(activeRoute);
+                  const fareInfo = getFareSummaryDetails(activeRoute.fare, recoveryMode);
+                  const freqText = leg1 ? getSegmentFrequencyLabel(leg1) : null;
+                  return (
+                    <div className="mobile-boarding-pass">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: '#2DD4BF' }}>
+                          {recoveryMode ? 'RECOVERY BUS' : 'BOARD BUS'} · {legTier.label.toUpperCase()}
+                        </span>
+                        <span className="font-mono-code" style={{ borderRadius: 6, background: 'rgba(255,255,255,0.14)', color: '#FBBF24', padding: '2px 8px', fontSize: 10.5, fontWeight: 700 }}>
+                          {fareInfo.headline}
+                        </span>
                       </div>
-                    )}
-                  </div>
 
-                  <div style={{ marginTop: 10, borderRadius: 11, background: 'rgba(255,255,255,0.1)', padding: '8px 11px' }}>
-                    <div className="font-mono-code" style={{ fontSize: 9.5, color: 'rgba(255,255,255,0.65)' }}>
-                      BOARDING STOP {leg1?.boarding_stop?.stop_code ? `(#${leg1.boarding_stop.stop_code})` : ''}
-                    </div>
-                    <div style={{ fontSize: 13.5, fontWeight: 700, color: '#FFFFFF', marginTop: 2 }}>
-                      {leg1?.boarding_stop?.stop_name || origin}
-                    </div>
-                    {leg1?.headsign && (
-                      <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.75)', marginTop: 2 }}>
-                        Towards {leg1.headsign}
+                      <div style={{ marginTop: 6, display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
+                        <div className="font-mono-code" style={{ fontSize: 25, fontWeight: 700, color: legTier.tone === 'cobalt' ? '#93C5FD' : '#FFFFFF' }}>
+                          {primaryBus}
+                        </div>
+                        {activeTiming.departureTime && activeTiming.arrivalTime && (
+                          <div className="font-mono-code" style={{ fontSize: 11, color: '#2DD4BF' }}>
+                            {activeTiming.departureTime} → {activeTiming.arrivalTime}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                </div>
+
+                      <div style={{ marginTop: 6, fontSize: 11, color: 'rgba(255,255,255,0.82)', display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        <span>{activeTiming.rideMinutes}m ride</span>
+                        {activeRoute.transfer_count > 0 && <span>· {activeTiming.transferWaitMinutes}m xfer wait</span>}
+                        <span>· {activeTiming.scheduledDurationMinutes}m trip</span>
+                        {activeTiming.preBoardWaitMinutes > 0 && (
+                          <span>(excl. {activeTiming.preBoardWaitMinutes}m wait before boarding)</span>
+                        )}
+                      </div>
+
+                      {freqText && (
+                        <div className="font-mono-code" style={{ marginTop: 4, fontSize: 10, color: 'rgba(255,255,255,0.7)' }}>
+                          {freqText}
+                        </div>
+                      )}
+
+                      {fareInfo.breakdown && (
+                        <div className="font-mono-code" style={{ marginTop: 5, fontSize: 10.5, color: '#FDE68A' }}>
+                          {fareInfo.breakdown}
+                        </div>
+                      )}
+
+                      <div style={{ marginTop: 10, borderRadius: 11, background: 'rgba(255,255,255,0.1)', padding: '8px 11px' }}>
+                        <div className="font-mono-code" style={{ fontSize: 9.5, color: 'rgba(255,255,255,0.65)' }}>
+                          BOARDING STOP {leg1?.boarding_stop?.stop_code ? `(#${leg1.boarding_stop.stop_code})` : ''}
+                        </div>
+                        <div style={{ fontSize: 13.5, fontWeight: 700, color: '#FFFFFF', marginTop: 2 }}>
+                          {leg1?.boarding_stop?.stop_name || origin}
+                        </div>
+                        {leg1?.headsign && (
+                          <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.75)', marginTop: 2 }}>
+                            Towards {leg1.headsign}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {nearbyAlternatives.length > 0 && (
                   <div className="ambiguity-panel" style={{ borderColor: 'rgba(15,118,110,0.35)', background: '#F0FDFA' }}>
@@ -569,7 +665,9 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                         >
                           <strong>{alt.note}</strong>
                           <small>
+                            {alt.walk_verified ? 'Verified walk · ' : ''}
                             {alt.best_transfer_count === 0 ? 'Direct' : `${alt.best_transfer_count} transfer`} · {alt.best_route_label}
+                            {alt.best_arrival_time ? ` · Arr ${formatDisplayTime(alt.best_arrival_time)}` : ''}
                             {alt.best_fare_display ? ` · ${alt.best_fare_display}` : ''}
                             {alt.total_walk_meters > 0 ? ` · ${formatApproximateWalk(alt.total_walk_meters)}` : ''}
                           </small>

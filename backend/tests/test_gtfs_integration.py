@@ -1184,6 +1184,387 @@ F_OP,B_OPPOSITE,Z1,Z4,
         self.assertEqual(st_rec, 200)
         self.assertEqual(res_rec["routes"][0]["fare"]["label"], "Estimated remaining fare ₹91")
 
+    def test_arrival_time_beats_fewer_stops_and_departure_time_filtering(self) -> None:
+        files = {
+            "agency.txt": """
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+BMTC,BMTC,https://mybmtc.karnataka.gov.in/english,Asia/Kolkata,en
+""",
+            "stops.txt": """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,zone_id
+O1,1001,Origin Hub,12.910,77.480,Z1
+M1,1002,Mid Stop A,12.920,77.490,Z2
+M2,1003,Mid Stop B,12.925,77.495,Z2
+M3,1004,Mid Stop C,12.930,77.500,Z2
+M4,1008,Mid Stop D,12.942,77.516,Z3
+H_FAST,1005,Fast Junction,12.935,77.510,Z3
+H_SLOW,1006,Slow Junction,12.940,77.515,Z3
+D1,1007,Target Bunk,12.950,77.520,Z4
+""",
+            "routes.txt": """
+route_id,agency_id,route_short_name,route_long_name,route_type,route_desc
+R_SLOW_DIR,BMTC,900-SLOW,Slow Fewer-Stop Direct,3,Ordinary
+R_L1_FAST,BMTC,401-KC,Fast Leg 1 More Stops,3,Ordinary
+R_L2_FAST,BMTC,401-R,Fast Leg 2 Earlier Arrival,3,Ordinary
+R_L1_ALT,BMTC,401-N,Slow Evening Transfer,3,Ordinary
+R_L2_LATE,BMTC,401-LATE,Late Leg 2 Fewer Stops,3,Ordinary
+""",
+            "calendar.txt": """
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+WK,1,1,1,1,1,1,1,20261101,20261231
+""",
+            "trips.txt": """
+route_id,service_id,trip_id,trip_headsign,direction_id
+R_SLOW_DIR,WK,T_SD_1,Target Bunk,0
+R_L1_FAST,WK,T_F1_1,Fast Junction,0
+R_L2_FAST,WK,T_F2_1,Target Bunk,0
+R_L2_FAST,WK,T_F2_LATE,Target Bunk,0
+R_L1_ALT,WK,T_A1_1,Slow Junction,0
+R_L2_LATE,WK,T_L2_1,Target Bunk,0
+""",
+            "stop_times.txt": """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+T_SD_1,14:00:00,14:00:00,O1,1,0,0
+T_SD_1,14:40:00,14:40:00,D1,2,0,0
+T_F1_1,11:28:00,11:28:00,O1,1,0,0
+T_F1_1,11:32:00,11:32:00,M1,2,0,0
+T_F1_1,11:36:00,11:36:00,M2,3,0,0
+T_F1_1,11:40:00,11:40:00,M3,4,0,0
+T_F1_1,11:45:00,11:45:00,H_FAST,5,0,0
+T_F2_1,11:55:00,11:55:00,H_FAST,1,0,0
+T_F2_1,12:00:00,12:00:00,M4,2,0,0
+T_F2_1,12:08:00,12:08:00,D1,3,0,0
+T_F2_LATE,24:30:00,24:30:00,H_FAST,1,0,0
+T_F2_LATE,24:45:00,24:45:00,D1,2,0,0
+T_A1_1,11:28:00,11:28:00,O1,1,0,0
+T_A1_1,11:42:00,11:42:00,H_SLOW,2,0,0
+T_L2_1,17:45:00,17:45:00,H_SLOW,1,0,0
+T_L2_1,18:00:00,18:00:00,D1,2,0,0
+""",
+        }
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        # Route with MORE stops (6 stops, 1-transfer, arrives 12:08) MUST beat BOTH fewer-stop 14:40 direct AND 18:00 transfer.
+        st, res = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={
+                "origin_stop_id": "O1",
+                "destination_stop_id": "D1",
+                "service_date": "2026-11-30",
+                "departure_time": "11:28",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(res["departure_time"], "11:28")
+        top = res["routes"][0]
+        self.assertEqual([s["route_short_name"] for s in top["segments"]], ["401-KC", "401-R"])
+        self.assertEqual(top["stop_count"], 6)
+        self.assertEqual(top["arrival_time"], "12:08:00")
+        self.assertEqual(top["ride_minutes"], 30)
+        self.assertEqual(top["transfer_wait_minutes"], 10)
+        self.assertEqual(top["scheduled_duration_minutes"], 40)
+        self.assertEqual(top["pre_board_wait_minutes"], 0)
+        self.assertIn("Bus 401-KC", top["segments"][0]["trip_frequency_label"])
+        self.assertEqual(res["routes"][1]["segments"][0]["route_short_name"], "900-SLOW")
+
+        # Recovery departing at or after 14:15 catches late after-midnight 24:30 trip.
+        st_rec, res_rec = call_api(
+            app,
+            "POST",
+            "/api/recover",
+            json_body={
+                "current_stop_id": "H_FAST",
+                "destination_stop_id": "D1",
+                "service_date": "2026-11-30",
+                "departure_time": "14:15",
+            },
+        )
+        self.assertEqual(st_rec, 200)
+        self.assertEqual(res_rec["routes"][0]["departure_time"], "24:30:00")
+        self.assertEqual(res_rec["routes"][0]["arrival_time"], "24:45:00")
+
+    def test_duplicate_stop_direct_hint_and_verified_nearby_walking(self) -> None:
+        files = {
+            "agency.txt": """
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+BMTC,BMTC,https://mybmtc.karnataka.gov.in/english,Asia/Kolkata,en
+""",
+            "stops.txt": """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,zone_id
+KP_A,28995,Kengeri Police station,12.9175,77.4840,Z1
+KP_B,30802,Kengeri Police station,12.9181,77.4843,Z1
+MID_LOOP,40001,Doddabele Loop,12.9050,77.4750,Z2
+RR_PB,32720,RR Nagara Petrol Bunk,12.9270,77.5150,Z3
+""",
+            "routes.txt": """
+route_id,agency_id,route_short_name,route_long_name,route_type,route_desc
+R_LOOP,BMTC,MF-46,Kengeri Loop Feeder,3,Ordinary
+R_DIRECT,BMTC,227-T,BEML5-RRG-CKT,3,Ordinary
+""",
+            "calendar.txt": """
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+ALL,1,1,1,1,1,1,1,20261101,20261231
+""",
+            "trips.txt": """
+route_id,service_id,trip_id,trip_headsign,direction_id
+R_LOOP,ALL,T_LOOP,Kengeri,0
+R_DIRECT,ALL,T_227,BEML Layout 5th Stage,1
+""",
+            "stop_times.txt": """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+T_LOOP,11:05:00,11:05:00,KP_A,1,0,0
+T_LOOP,11:18:00,11:18:00,MID_LOOP,2,0,0
+T_LOOP,11:44:00,11:44:00,KP_B,3,0,0
+T_227,11:23:59,11:23:59,KP_B,1,0,0
+T_227,11:38:47,11:38:47,RR_PB,2,0,0
+""",
+        }
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        # Ambiguous search surfaces KP_B (#30802) first with direct 227-T hint.
+        st_amb, amb = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={
+                "origin": "Kengeri Police station",
+                "destination_stop_id": "RR_PB",
+                "service_date": "2026-11-28",
+                "departure_time": "11:00",
+            },
+        )
+        self.assertEqual(st_amb, 409)
+        cands = amb["detail"]["origin_candidates"]
+        self.assertEqual(cands[0]["stop_id"], "KP_B")
+        self.assertTrue(cands[0]["has_direct_to_peer"])
+        self.assertIn("227-T", cands[0]["platform_hint"])
+
+        # Picking KP_A (#28995) at 11:00 has no direct route, suggests verified walk (~77m -> ~2 min) to catch 227-T at 11:23:59.
+        st_walk, walk_res = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={
+                "origin_stop_id": "KP_A",
+                "destination_stop_id": "RR_PB",
+                "service_date": "2026-11-28",
+                "departure_time": "11:00",
+            },
+        )
+        self.assertEqual(st_walk, 404)
+        alts = walk_res["detail"]["nearby_alternatives"]
+        self.assertEqual(alts[0]["alt_origin_stop"]["stop_id"], "KP_B")
+        self.assertTrue(alts[0]["walk_verified"])
+        self.assertIn("227-T", alts[0]["best_route_label"])
+
+        # At 11:23:30 (11:23 + <1 min left to walk 77m), 227-T at 11:23:59 is NOT catchable after walking!
+        st_late, late_res = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={
+                "origin_stop_id": "KP_A",
+                "destination_stop_id": "RR_PB",
+                "service_date": "2026-11-28",
+                "departure_time": "11:23:30",
+            },
+        )
+        self.assertEqual(st_late, 404)
+        self.assertEqual(late_res["detail"]["nearby_alternatives"], [])
+
+    def test_hindi_mixed_script_rr_variants_and_single_side_resolution(self) -> None:
+        files = {
+            "agency.txt": """
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+BMTC,BMTC,https://mybmtc.karnataka.gov.in/english,Asia/Kolkata,en
+""",
+            "stops.txt": """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,zone_id
+BSK1,21001,Banashankari Bus Station,12.925,77.546,Z1
+RR_PB,32720,RR Nagara Petrol Bunk,12.927,77.515,Z2
+RJ_GATE,32721,Rajarajeshwari Gate,12.922,77.516,Z2
+DWK1,50001,Dwaraka Nagara,12.931,77.521,Z3
+MNS1,50002,Manasa Nagara,12.932,77.522,Z3
+""",
+            "routes.txt": """
+route_id,agency_id,route_short_name,route_long_name,route_type
+R1,BMTC,210,BSK to RR,3
+""",
+            "calendar.txt": """
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+WK,1,1,1,1,1,1,1,20261101,20261231
+""",
+            "trips.txt": """
+route_id,service_id,trip_id,trip_headsign,direction_id
+R1,WK,T1,RR Nagara Petrol Bunk,0
+""",
+            "stop_times.txt": """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+T1,10:00:00,10:00:00,BSK1,1,0,0
+T1,10:12:00,10:12:00,RJ_GATE,2,0,0
+T1,10:20:00,10:20:00,RR_PB,3,0,0
+""",
+        }
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        for q in ("आर.आर. नगर", "R R नगर", "आर आर Nagar", "RRनगर"):
+            st, res = call_api(app, "GET", "/api/stops/search", query={"q": q})
+            self.assertEqual(st, 200)
+            ids = [s["stop_id"] for s in res["stops"]]
+            self.assertIn("RR_PB", ids, msg=f"Missing RR_PB for {q}")
+            self.assertNotIn("DWK1", ids)
+            self.assertNotIn("MNS1", ids)
+
+        st_rj, res_rj = call_api(app, "GET", "/api/stops/search", query={"q": "राजा राजेश्वरी नगर"})
+        self.assertEqual(st_rj, 200)
+        self.assertIn("RJ_GATE", [s["stop_id"] for s in res_rj["stops"]])
+
+        st_bsk, res_bsk = call_api(app, "GET", "/api/stops/search", query={"q": "वनशंकरी"})
+        self.assertEqual(st_bsk, 200)
+        self.assertEqual(res_bsk["stops"][0]["stop_id"], "BSK1")
+
+        # Partial STOP_NOT_FOUND preserves resolved origin stop metadata for UI retention.
+        st_404, err_404 = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={"origin": "वनशंकरी", "destination": "अजनबी जगह एक्सवाईजेड", "service_date": "2026-11-28"},
+        )
+        self.assertEqual(st_404, 404)
+        self.assertEqual(err_404["detail"]["code"], "STOP_NOT_FOUND")
+        self.assertEqual(err_404["detail"]["resolved_origin"]["stop_id"], "BSK1")
+
+    def test_platform_reverse_variant_and_bmtc_stage_tariff_recovery(self) -> None:
+        files = {
+            "agency.txt": """
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+BMTC,BMTC,https://mybmtc.karnataka.gov.in/english,Asia/Kolkata,en
+""",
+            "stops.txt": """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,zone_id,parent_station
+BSK_FWD,21001,Banashankari Bus Station,12.9250,77.5460,Z_BSK_F,STN_BSK
+BSK_REV,21002,Banashankari Bus Station,12.9253,77.5463,Z_BSK_R,STN_BSK
+KGR_FWD,22001,Kengeri Bus Stop,12.9050,77.4850,Z_KGR_F,STN_KGR
+KGR_REV,22002,Kengeri Bus Stop,12.9053,77.4852,Z_KGR_R,STN_KGR
+END_MID,23001,Mid Stage Stop,12.9150,77.5150,Z_MID,
+END_FAR,24001,Outer Stage Stop,12.9600,77.5900,Z_FAR,
+""",
+            "translations.txt": """
+table_name,field_name,record_id,language,translation
+stops,stop_name,BSK_REV,kn,ಬನಶಂಕರಿ
+stops,stop_name,KGR_REV,kn,ಕೆಂಗೇರಿ
+""",
+            "routes.txt": """
+route_id,agency_id,route_short_name,route_long_name,route_type,route_desc
+R_375D,BMTC,375-D,BEML5-BSK,3,Mobile ticketing; Ordinary
+R_MF_UNPRICED,BMTC,MF-14VJ,BSK Feeder,3,Ordinary
+R_V_UNPRICED,BMTC,V-500X,Vajra Unpriced,3,Vajra
+R_API_UNK,BMTC,MF-18T,API Only Route,3,From BMTC's own route data (Namma BMTC app)
+""",
+            "calendar.txt": """
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+WK,1,1,1,1,1,1,1,20261101,20261231
+""",
+            "trips.txt": """
+route_id,service_id,trip_id,trip_headsign,direction_id
+R_375D,WK,T375_REV,Banashankari,1
+R_MF_UNPRICED,WK,TMF_ORD,Mid Stage Stop,0
+R_V_UNPRICED,WK,TV_AC,Mid Stage Stop,0
+R_API_UNK,WK,TAPI_1,Outer Stage Stop,0
+""",
+            "stop_times.txt": """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+T375_REV,09:00:00,09:00:00,KGR_REV,1,0,0
+T375_REV,09:30:00,09:30:00,BSK_REV,2,0,0
+TMF_ORD,10:00:00,10:00:00,BSK_FWD,1,0,0
+TMF_ORD,10:15:00,10:15:00,END_MID,2,0,0
+TV_AC,10:00:00,10:00:00,BSK_FWD,1,0,0
+TV_AC,10:12:00,10:12:00,END_MID,2,0,0
+TAPI_1,10:25:00,10:25:00,END_MID,1,0,0
+TAPI_1,10:50:00,10:50:00,END_FAR,2,0,0
+""",
+            "fare_attributes.txt": """
+fare_id,price,currency_type,payment_method,transfers,agency_id
+F10,10.00,INR,0,0,BMTC
+F18,18.00,INR,0,0,BMTC
+F20,20.00,INR,0,0,BMTC
+F25,25.00,INR,0,0,BMTC
+F30,30.00,INR,0,0,BMTC
+""",
+            "fare_rules.txt": """
+fare_id,route_id,origin_id,destination_id,contains_id
+F25,R_375D,Z_BSK_F,Z_KGR_F,
+""",
+        }
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        # 1. Reverse trip using opposite platforms recovers exact ₹25 GTFS rule.
+        st1, r1 = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={"origin_stop_id": "KGR_REV", "destination_stop_id": "BSK_REV", "service_date": "2026-11-28"},
+        )
+        self.assertEqual(st1, 200)
+        self.assertEqual(r1["routes"][0]["fare"]["status"], "priced")
+        self.assertEqual(r1["routes"][0]["fare"]["total_display"], "₹25")
+
+        # Canonical EN vs KN produce identical fare when exact stops are resolved.
+        st_kn, r_kn = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={
+                "origin": "ಕೆಂಗೇರಿ",
+                "destination": "ಬನಶಂಕರಿ",
+                "destination_stop_id": "BSK_REV",
+                "service_date": "2026-11-28",
+            },
+        )
+        self.assertEqual(st_kn, 200)
+        self.assertEqual(r_kn["routes"][0]["fare"]["total_display"], r1["routes"][0]["fare"]["total_display"])
+
+        # 2. Unpriced Ordinary vs Vajra use documented BMTC tariff tables distinctly (never Ordinary fare on AC).
+        st2, r2 = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={"origin_stop_id": "BSK_FWD", "destination_stop_id": "END_MID", "service_date": "2026-11-28"},
+        )
+        self.assertEqual(st2, 200)
+        by_bus = {rt["segments"][0]["route_short_name"]: rt["fare"] for rt in r2["routes"]}
+        self.assertEqual(by_bus["MF-14VJ"]["status"], "priced")
+        self.assertTrue(by_bus["MF-14VJ"]["is_estimate"])
+        self.assertIn("BMTC Ordinary 2-km stage tariff", by_bus["MF-14VJ"]["source"])
+        self.assertEqual(by_bus["V-500X"]["status"], "priced")
+        self.assertTrue(by_bus["V-500X"]["is_estimate"])
+        self.assertIn("BMTC Vajra (AC) 2-km stage tariff", by_bus["V-500X"]["source"])
+        self.assertGreater(by_bus["V-500X"]["total_paise"], by_bus["MF-14VJ"]["total_paise"])
+
+        # 3. Transfer mixing priced Leg 1 + unknown-class BMTC-API Leg 2 stays partial & names missing leg cleanly.
+        st3, r3 = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={"origin_stop_id": "BSK_FWD", "destination_stop_id": "END_FAR", "service_date": "2026-11-28"},
+        )
+        self.assertEqual(st3, 200)
+        f3 = r3["routes"][0]["fare"]
+        self.assertEqual(f3["status"], "partial")
+        self.assertEqual(f3["label"], "Total fare unavailable")
+        self.assertIn("Bus MF-18T fare unknown", f3["breakdown_display"])
+        self.assertIn("Total unavailable", f3["breakdown_display"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,7 @@ interface AcousticCommandDeckProps {
   voiceBackendNote: string;
   onRetrySpeech?: () => void;
   onMicClick: () => void;
+  onRepeatDestinationMic?: () => void;
   onSpeakGuide: () => void;
   onStopSpeaking: () => void;
   onRunShortcut: (shortcut: VoiceDemoShortcut) => void;
@@ -84,6 +85,7 @@ export const AcousticCommandDeck: React.FC<AcousticCommandDeckProps> = ({
   voiceBackendNote,
   onRetrySpeech,
   onMicClick,
+  onRepeatDestinationMic,
   onSpeakGuide,
   onStopSpeaking,
   onRunShortcut,
@@ -369,6 +371,16 @@ export const AcousticCommandDeck: React.FC<AcousticCommandDeckProps> = ({
                     >
                       {hindiChoicePrompt.rrLabel}
                     </button>
+                    {onRepeatDestinationMic && origin.trim() && (
+                      <button
+                        type="button"
+                        onClick={onRepeatDestinationMic}
+                        className="deck-confirm-btn"
+                        style={{ background: 'rgba(15,118,110,0.45)', border: '1px solid rgba(45,212,191,0.4)' }}
+                      >
+                        {language === 'hi-IN' ? 'केवल मंज़िल फिर बोलें' : 'Repeat destination'}
+                      </button>
+                    )}
                   </div>
                 )}
                 {pendingConfirm && !hindiChoicePrompt && (
@@ -413,7 +425,17 @@ export const AcousticCommandDeck: React.FC<AcousticCommandDeckProps> = ({
                 fontSize: 12,
               }}>
                 <AlertCircle size={15} />
-                <span>{error}</span>
+                <span style={{ flex: 1 }}>{error}</span>
+                {onRepeatDestinationMic && origin.trim() && (
+                  <button
+                    type="button"
+                    onClick={onRepeatDestinationMic}
+                    className="deck-confirm-btn"
+                    style={{ background: '#0F766E', flexShrink: 0 }}
+                  >
+                    {language === 'hi-IN' ? 'मंज़िल फिर बोलें' : 'Repeat destination'}
+                  </button>
+                )}
               </div>
             )}
           </div>

@@ -28,11 +28,13 @@ import {
   StopCandidate,
 } from '../types/transit';
 import {
-  computeTripDurationMinutes,
   formatApproximateWalk,
-  formatShortTime,
+  formatDisplayTime,
   formatStopMeta,
   getFareHeadline,
+  getFareSummaryDetails,
+  getRouteTimingSummary,
+  getSegmentFrequencyLabel,
   getServiceTierInfo,
   getTransferFareBreakdown,
   isRouteAcOrVajra,
@@ -159,7 +161,10 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6, width: '100%' }}>
                   <strong>{alt.note}</strong>
                   <span className="font-mono-code" style={{ fontSize: 10.5, fontWeight: 700, color: '#0F766E' }}>
-                    {xferText} · {alt.best_stop_count} stops{alt.best_fare_display ? ` · ${alt.best_fare_display}` : ''}
+                    {alt.walk_verified ? 'Verified walk · ' : ''}
+                    {xferText} · {alt.best_stop_count} stops
+                    {alt.best_fare_display ? ` · ${alt.best_fare_display}` : ''}
+                    {alt.best_arrival_time ? ` · Arr ${formatDisplayTime(alt.best_arrival_time)}` : ''}
                   </span>
                 </div>
                 <small>
@@ -170,6 +175,9 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                   {alt.destination_walk_meters > 0 ? ` (${formatApproximateWalk(alt.destination_walk_meters)})` : ''}
                   {' · '}
                   {alt.best_route_label}
+                  {alt.best_departure_time && alt.best_arrival_time
+                    ? ` · ${formatDisplayTime(alt.best_departure_time)} → ${formatDisplayTime(alt.best_arrival_time)}`
+                    : ''}
                 </small>
               </button>
             );
@@ -438,8 +446,8 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
 
   const leg1 = activeRoute.segments[0];
   const primaryBus = leg1?.route_short_name || leg1?.line_name || activeRoute.label;
-  const durationMin = computeTripDurationMinutes(leg1?.sample_departure_time, activeRoute.segments[activeRoute.segments.length - 1]?.sample_arrival_time);
-  const fareHeadline = getFareHeadline(activeRoute.fare, recoveryMode);
+  const activeTiming = getRouteTimingSummary(activeRoute);
+  const activeFareDetails = getFareSummaryDetails(activeRoute.fare, recoveryMode);
   const transferBreakdown = getTransferFareBreakdown(activeRoute.fare);
   const routeAc = isRouteAcOrVajra(activeRoute);
 
@@ -451,7 +459,8 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
           {routes.map((route, idx) => {
             const isSelected = idx === selectedRoute;
             const isTransfer = route.transfer_count > 0;
-            const headline = getFareHeadline(route.fare, recoveryMode);
+            const fareSummary = getFareSummaryDetails(route.fare, recoveryMode);
+            const cardTiming = getRouteTimingSummary(route);
             const routeTier = isRouteAcOrVajra(route);
             return (
               <button
@@ -477,14 +486,26 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                         : 'Direct'}
                   </span>
                   <span className="font-mono-code" style={{ fontSize: 11, fontWeight: 700, color: '#111315' }}>
-                    {route.stop_count} stops
+                    {cardTiming.arrivalTime ? `Arr ${cardTiming.arrivalTime}` : `${route.stop_count} stops`}
                   </span>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 5, width: '100%' }}>
                   <strong style={{ fontSize: 13.5, color: '#111315' }}>{route.label}</strong>
+                  {(cardTiming.departureTime || cardTiming.arrivalTime) && (
+                    <span className="font-mono-code" style={{ fontSize: 10.5, color: '#4A5056' }}>
+                      {cardTiming.departureTime} → {cardTiming.arrivalTime} · {cardTiming.rideMinutes}m ride
+                      {isTransfer ? ` · ${cardTiming.transferWaitMinutes}m wait` : ''}
+                      {` · ${route.stop_count} stops`}
+                    </span>
+                  )}
                   <span className={route.fare?.status === 'priced' ? 'fare-pill-badge' : 'fare-pill-badge unavailable'} style={{ alignSelf: 'flex-start' }}>
-                    {headline}
+                    {fareSummary.headline}
                   </span>
+                  {route.fare?.status === 'partial' && fareSummary.breakdown && (
+                    <span className="font-mono-code" style={{ fontSize: 10, color: '#92400E', lineHeight: 1.35 }}>
+                      {fareSummary.breakdown}
+                    </span>
+                  )}
                 </div>
               </button>
             );
@@ -567,38 +588,56 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
 
         {/* Key Telemetry Strip (Strictly Real Backend Fields) */}
         <div className="telemetry-strip">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-            <Clock size={17} color="#0F766E" />
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 9 }}>
+            <Clock size={17} color="#0F766E" style={{ flexShrink: 0, marginTop: 2 }} />
             <div>
-              <div className="font-mono-code" style={{ fontSize: 9.5, color: '#787F87' }}>STOPS & SAMPLE TIME</div>
+              <div className="font-mono-code" style={{ fontSize: 9.5, color: '#787F87' }}>DEPART → ARRIVE & WAIT</div>
               <div className="font-mono-code" style={{ fontSize: 13, fontWeight: 700 }}>
-                {activeRoute.stop_count} stops
-                {durationMin != null && durationMin > 0 ? ` · ~${durationMin}m` : ''}
+                {activeTiming.departureTime && activeTiming.arrivalTime
+                  ? `${activeTiming.departureTime} → ${activeTiming.arrivalTime}`
+                  : `${activeRoute.stop_count} stops`}
+              </div>
+              <div style={{ fontSize: 10.5, color: '#4A5056', marginTop: 2, lineHeight: 1.4 }}>
+                {activeTiming.rideMinutes}m riding
+                {activeRoute.transfer_count > 0 ? ` · ${activeTiming.transferWaitMinutes}m transfer wait` : ''}
+                {` · ${activeTiming.scheduledDurationMinutes}m trip`}
+                {activeTiming.preBoardWaitMinutes > 0
+                  ? ` (excludes ${activeTiming.preBoardWaitMinutes}m pre-board wait · ${activeTiming.totalElapsedMinutes}m from ${activeRoute.depart_after_time || 'search'})`
+                  : ' (from boarding)'}
               </div>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-            <Bus size={17} color="#E05A2B" />
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 9 }}>
+            <Bus size={17} color="#E05A2B" style={{ flexShrink: 0, marginTop: 2 }} />
             <div>
-              <div className="font-mono-code" style={{ fontSize: 9.5, color: '#787F87' }}>SCHEDULED TRIPS</div>
-              <div className="font-mono-code" style={{ fontSize: 12.5, fontWeight: 700 }}>
-                {leg1?.sample_departure_time
-                  ? `${formatShortTime(leg1.sample_departure_time)} · ${leg1.departures_on_date ?? 1}/day`
-                  : `${leg1?.departures_on_date ?? 1} scheduled`}
+              <div className="font-mono-code" style={{ fontSize: 9.5, color: '#787F87' }}>SCHEDULED TRIPS BY BUS</div>
+              <div className="font-mono-code" style={{ fontSize: 11.5, fontWeight: 700, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                {activeRoute.segments.map((seg, idx) => (
+                  <span key={`${seg.line_id}-freq-${idx}`}>
+                    {getSegmentFrequencyLabel(seg) || `Bus ${seg.route_short_name || seg.line_name}: ${seg.departures_on_date ?? 1} scheduled`}
+                  </span>
+                ))}
               </div>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-            <IndianRupee size={17} color="#0F766E" />
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 9 }}>
+            <IndianRupee size={17} color="#0F766E" style={{ flexShrink: 0, marginTop: 2 }} />
             <div>
-              <div className="font-mono-code" style={{ fontSize: 9.5, color: '#787F87' }}>ESTIMATED ADULT FARE</div>
-              <div className="font-mono-code" style={{ fontSize: 13, fontWeight: 700 }}>
-                {activeRoute.fare?.total_display || 'Unavailable'}
+              <div className="font-mono-code" style={{ fontSize: 9.5, color: '#787F87' }}>
+                {recoveryMode || activeRoute.fare?.is_recovery_remaining ? 'REMAINING FARE' : 'ESTIMATED ADULT FARE'}
               </div>
-              {activeRoute.fare?.basis && (
-                <div style={{ fontSize: 10, color: '#787F87' }}>{activeRoute.fare.basis}</div>
+              <div className="font-mono-code" style={{ fontSize: 13, fontWeight: 700 }}>
+                {activeFareDetails.headline}
+              </div>
+              {activeFareDetails.breakdown && (
+                <div className="font-mono-code" style={{ fontSize: 10.5, fontWeight: 600, color: activeRoute.fare?.status === 'partial' ? '#92400E' : '#111315', marginTop: 2 }}>
+                  {activeFareDetails.breakdown}
+                </div>
+              )}
+              {activeFareDetails.sourceNote && (
+                <div style={{ fontSize: 10, color: '#787F87', marginTop: 2 }}>{activeFareDetails.sourceNote}</div>
               )}
             </div>
           </div>
@@ -666,8 +705,14 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                         {xferInfo && (
                           <span className="font-mono-code" style={{ borderRadius: 6, background: 'rgba(217,119,6,0.16)', color: '#92400E', padding: '2px 7px', fontSize: 10.5, fontWeight: 600 }}>
                             {xferInfo.same_stop
-                              ? `Same stop transfer · >= ${Math.max(1, Math.round((xferInfo.min_transfer_time || 0) / 60))}m wait`
-                              : `Walk ${xferInfo.from_stop_name} -> ${xferInfo.to_stop_name}`}
+                              ? `Same stop transfer · ${
+                                  xferInfo.scheduled_wait_minutes != null
+                                    ? `${xferInfo.scheduled_wait_minutes}m wait`
+                                    : `>= ${Math.max(1, Math.round((xferInfo.min_transfer_time || 0) / 60))}m wait`
+                                }`
+                              : `Walk ~${xferInfo.walk_meters || 0}m (${xferInfo.from_stop_name} -> ${xferInfo.to_stop_name})${
+                                  xferInfo.scheduled_wait_minutes != null ? ` · ${xferInfo.scheduled_wait_minutes}m wait` : ''
+                                }`}
                           </span>
                         )}
                       </div>
@@ -711,8 +756,9 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                       {seg.boarding_stop?.stop_code ? ` · STOP #${seg.boarding_stop.stop_code}` : ''}
                     </span>
                     {seg.sample_departure_time && seg.sample_arrival_time && (
-                      <span className="font-mono-code" style={{ fontSize: 11, color: '#787F87' }}>
-                        Sample trip: {formatShortTime(seg.sample_departure_time)} → {formatShortTime(seg.sample_arrival_time)}
+                      <span className="font-mono-code" style={{ fontSize: 11, color: '#4A5056', fontWeight: 600 }}>
+                        {formatDisplayTime(seg.sample_departure_time)} → {formatDisplayTime(seg.sample_arrival_time)}
+                        {seg.ride_minutes != null ? ` · ${seg.ride_minutes}m ride` : ''}
                       </span>
                     )}
                   </div>

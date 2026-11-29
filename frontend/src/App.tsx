@@ -54,6 +54,7 @@ import {
   RouteGeometryResponse,
   RouteOption,
   SimulationSnapshot,
+  SpeechRecognitionLike,
   SpeechRecognitionResultLike,
   StopCandidate,
   VoiceDemoShortcut,
@@ -121,9 +122,11 @@ export default function App() {
   const [mapExpanded, setMapExpanded] = useState(false);
   const desktopExpandBtnRef = useRef<HTMLButtonElement>(null);
   const mobileExpandBtnRef = useRef<HTMLButtonElement>(null);
-  // Per-card focus refs — keyed by route-card index so Escape can return focus to the clicked card
-  const cardFocusRefsRef = useRef<Map<number, HTMLButtonElement | null>>(new Map());
-  // Which element the expanded modal should return focus to on close
+  // Per-shell card focus refs so mobile & desktop never overwrite each other across breakpoints
+  const desktopCardRefsRef = useRef<Map<number, HTMLButtonElement | null>>(new Map());
+  const mobileCardRefsRef = useRef<Map<number, HTMLButtonElement | null>>(new Map());
+  // Tracks whether the expanded modal was opened via explicit card click vs Expand map button
+  const openedViaCardRef = useRef<boolean>(false);
   const modalReturnFocusRef = useRef<HTMLButtonElement | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -163,7 +166,8 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [gtfsHealth, setGtfsHealth] = useState<HealthResponse | null>(null);
 
-  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const recognitionSessionSeqRef = useRef(0);
   const originAbortRef = useRef<AbortController | null>(null);
   const destAbortRef = useRef<AbortController | null>(null);
   const originSeqRef = useRef(0);
@@ -539,7 +543,7 @@ export default function App() {
 
     return () => {
       active = false;
-      recognitionRef.current?.stop();
+      terminateActiveRecognition();
       stopAudioPlayback();
       if (lastKannadaAudioRef.current) {
         URL.revokeObjectURL(lastKannadaAudioRef.current.url);
@@ -1075,7 +1079,25 @@ export default function App() {
     );
   }
 
+  function terminateActiveRecognition() {
+    recognitionSessionSeqRef.current += 1;
+    const prev = recognitionRef.current;
+    if (prev) {
+      prev.onresult = null;
+      prev.onerror = null;
+      prev.onend = null;
+      try {
+        prev.stop();
+      } catch {
+        // Ignore if recognition already stopped.
+      }
+      recognitionRef.current = null;
+    }
+  }
+
   function startListening(targetMode: 'full' | 'origin' | 'destination' = 'full') {
+    terminateActiveRecognition();
+    const sessionSeq = recognitionSessionSeqRef.current;
     setError('');
     setConfirmText('');
     if (targetMode === 'full') {
@@ -1102,6 +1124,7 @@ export default function App() {
       recognition.interimResults = false;
       recognition.maxAlternatives = 5;
       recognition.onresult = (event) => {
+        if (sessionSeq !== recognitionSessionSeqRef.current) return;
         gotResult = true;
         // Combine multi-chunk results faithfully while preserving all alternatives from result segments.
         const combinedPrimaryParts: string[] = [];
@@ -1137,6 +1160,7 @@ export default function App() {
         void handleTranscript(rawPrimary, finalConfidence, alternatives, targetMode);
       };
       recognition.onerror = (event) => {
+        if (sessionSeq !== recognitionSessionSeqRef.current) return;
         hadError = true;
         voiceTargetRef.current = 'full';
         setVoiceTarget('full');
@@ -1148,9 +1172,16 @@ export default function App() {
         };
         setError(messages[event.error] || currentLanguage.retry);
         setListening(false);
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+        }
         setStatus('Voice input unavailable');
       };
       recognition.onend = () => {
+        if (sessionSeq !== recognitionSessionSeqRef.current) return;
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+        }
         setListening(false);
         if (!gotResult && !hadError) {
           voiceTargetRef.current = 'full';
@@ -1172,6 +1203,7 @@ export default function App() {
             : 'Listening…',
       );
     } catch {
+      if (sessionSeq !== recognitionSessionSeqRef.current) return;
       voiceTargetRef.current = 'full';
       setVoiceTarget('full');
       setError('Could not start the microphone. Please check browser permission and try again.');
@@ -1180,7 +1212,9 @@ export default function App() {
   }
 
   function stopListening() {
-    recognitionRef.current?.stop();
+    terminateActiveRecognition();
+    voiceTargetRef.current = 'full';
+    setVoiceTarget('full');
     setListening(false);
     setStatus('Ready when you are');
   }
@@ -1383,8 +1417,15 @@ export default function App() {
   /** Called when the rider explicitly clicks a route card — selects AND opens the expanded map. */
   function chooseRouteAndOpen(index: number) {
     chooseRoute(index);
-    // Point the modal's return-focus at the card that was clicked
-    modalReturnFocusRef.current = cardFocusRefsRef.current.get(index) ?? null;
+    openedViaCardRef.current = true;
+    const targetMap = isMobileViewport ? mobileCardRefsRef.current : desktopCardRefsRef.current;
+    modalReturnFocusRef.current = targetMap.get(index) ?? null;
+    setMapExpanded(true);
+  }
+
+  function openExpandedMapFromPreview() {
+    openedViaCardRef.current = false;
+    modalReturnFocusRef.current = null;
     setMapExpanded(true);
   }
 
@@ -1595,8 +1636,13 @@ export default function App() {
     onSelectRoute: chooseRoute,
     onSelectRouteAndOpen: chooseRouteAndOpen,
     onRegisterCardRef: (idx: number, el: HTMLButtonElement | null) => {
-      cardFocusRefsRef.current.set(idx, el);
+      mobileCardRefsRef.current.set(idx, el);
     },
+    onUseNowTime: () => {
+      departureTimeDirtyRef.current = false;
+      setDepartureTime(getBengaluruCurrentHHMM());
+    },
+    listeningTarget: voiceTarget,
     recoveryMode,
     onEnterRecovery: useMissedStopFlow,
     onExitRecovery: () => setRecoveryMode(false),
@@ -1609,7 +1655,7 @@ export default function App() {
     geometryStatus,
     getSimulationSnapshot,
     subscribeSimulation,
-    onOpenExpandedMap: () => setMapExpanded(true),
+    onOpenExpandedMap: openExpandedMapFromPreview,
     expandButtonRef: mobileExpandBtnRef,
     showMapPreview: isMobileViewport && !mapExpanded,
     onStartJourney: startJourney,
@@ -1625,7 +1671,13 @@ export default function App() {
     },
     spokenScript: currentSpokenSummary,
     onMicClick: () => handleMicClick(),
-    onRepeatDestinationMic: () => startListening('destination'),
+    onRepeatDestinationMic: () => {
+      if (listening && voiceTargetRef.current === 'destination') {
+        stopListening();
+      } else {
+        startListening('destination');
+      }
+    },
     onSpeakGuide: () => speak(currentSpokenSummary, language, true),
     onStopSpeaking: stopAudioPlayback,
     onRunShortcut: handleRunShortcut,
@@ -2085,7 +2137,7 @@ export default function App() {
                   selectedRoute={selectedRoute}
                   onSelectRoute={chooseRoute}
                   onSelectRouteAndOpen={chooseRouteAndOpen}
-                  onRegisterCardRef={(idx, el) => { cardFocusRefsRef.current.set(idx, el); }}
+                  onRegisterCardRef={(idx, el) => { desktopCardRefsRef.current.set(idx, el); }}
                   origin={origin}
                   destination={destination}
                   originStopId={originStopId}
@@ -2121,7 +2173,7 @@ export default function App() {
                   geometryStatus={geometryStatus}
                   getSimulationSnapshot={getSimulationSnapshot}
                   subscribeSimulation={subscribeSimulation}
-                  onOpenExpandedMap={() => setMapExpanded(true)}
+                  onOpenExpandedMap={openExpandedMapFromPreview}
                   expandButtonRef={desktopExpandBtnRef}
                   showMapPreview={!isMobileViewport && !mapExpanded}
                   onStartJourney={startJourney}
@@ -2182,11 +2234,17 @@ export default function App() {
       </div>
 
       {/* EXPANDED INTERACTIVE ROUTE MAP & JOURNEY SIMULATION DIALOG */}
-      {activeRoute && routes.length > 0 && (
+      {activeRoute && routes.length > 0 && (() => {
+        const activeCardMap = isMobileViewport ? mobileCardRefsRef.current : desktopCardRefsRef.current;
+        if (openedViaCardRef.current) {
+          modalReturnFocusRef.current = activeCardMap.get(selectedRoute) ?? null;
+        }
+        return (
         <ExpandedRouteMapModal
           isOpen={mapExpanded}
           onClose={() => setMapExpanded(false)}
-          returnFocusRef={modalReturnFocusRef.current ? modalReturnFocusRef : (isMobileViewport ? mobileExpandBtnRef : desktopExpandBtnRef)}
+          returnFocusRef={openedViaCardRef.current && modalReturnFocusRef.current ? modalReturnFocusRef : (isMobileViewport ? mobileExpandBtnRef : desktopExpandBtnRef)}
+          isMobile={isMobileViewport}
           language={language}
           route={activeRoute}
           geometry={routeGeometry}
@@ -2205,7 +2263,8 @@ export default function App() {
           onSpeakGuide={() => speak(currentSpokenSummary, language, true)}
           onStopSpeaking={stopAudioPlayback}
         />
-      )}
+        );
+      })()}
 
       {/* LIVE GTFS TRANSPARENCY MODAL */}
       {showGtfsModal && (

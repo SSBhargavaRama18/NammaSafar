@@ -6,6 +6,8 @@ import {
   ArrowRight,
   Bus,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Footprints,
   MapPin,
@@ -322,8 +324,45 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
       map.invalidateSize();
     });
 
+    // Re-sync Leaflet viewport safely when orientation rotates or height changes after mount.
+    let lastSize = {
+      w: Math.round(el.getBoundingClientRect().width),
+      h: Math.round(el.getBoundingClientRect().height),
+    };
+    let resizeRaf: number | null = null;
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const rect = entries[0]?.contentRect;
+            if (!rect || rect.width <= 0 || rect.height <= 0) return;
+            const nextW = Math.round(rect.width);
+            const nextH = Math.round(rect.height);
+            if (nextW === lastSize.w && nextH === lastSize.h) return;
+            lastSize = { w: nextW, h: nextH };
+            if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf);
+            resizeRaf = window.requestAnimationFrame(() => {
+              const currentMap = mapRef.current;
+              const tl = timelineRef.current;
+              if (!currentMap) return;
+              currentMap.invalidateSize({ animate: false });
+              if (viewModeRef.current === 'full' && tl.bounds) {
+                currentMap.fitBounds(tl.bounds, {
+                  padding: interactive ? [30, 30] : [20, 20],
+                  maxZoom: 16,
+                  animate: false,
+                });
+              } else {
+                applyBusPosition(getSimulationSnapshot(), true);
+              }
+            });
+          })
+        : null;
+    if (ro) ro.observe(el);
+
     return () => {
       window.cancelAnimationFrame(rafId);
+      if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf);
+      ro?.disconnect();
       busMarkerRef.current = null;
       lastVehicleVisualRef.current = '';
       routeGroup.clearLayers();
@@ -641,12 +680,15 @@ interface ExpandedRouteMapModalProps extends SharedMapSimulationProps {
   isOpen: boolean;
   onClose: () => void;
   returnFocusRef: React.RefObject<HTMLButtonElement>;
+  /** Preserves desktop side-by-side layout when false (default). */
+  isMobile?: boolean;
 }
 
 export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
   isOpen,
   onClose,
   returnFocusRef,
+  isMobile = false,
   language,
   route,
   geometry,
@@ -666,6 +708,10 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
   onStopSpeaking,
 }) => {
   const [viewMode, setViewMode] = useState<'full' | 'follow'>('full');
+  const [mobileStopsOpen, setMobileStopsOpen] = useState(false);
+  const [mobileViewportH, setMobileViewportH] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerHeight : 800,
+  );
   const [tileErrors, setTileErrors] = useState(0);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const activeStopItemRef = useRef<HTMLDivElement | null>(null);
@@ -674,7 +720,30 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
   const loc = useMemo(() => getMapLocalization(language), [language]);
   const timeline = useMemo(() => buildRouteTimeline(route, geometry), [route, geometry]);
 
-  // Focus dialog controls when opening; return focus to Expand map button when closing.
+  // Collapse the mobile ordered stop list whenever the modal opens fresh on a route.
+  useEffect(() => {
+    if (!isOpen) {
+      setMobileStopsOpen(false);
+    }
+  }, [isOpen]);
+
+  // Keep mobile map height comfortable across portrait and rotated landscape viewports.
+  useEffect(() => {
+    if (!isOpen || !isMobile || typeof window === 'undefined') return undefined;
+    const syncHeight = () => {
+      const nextH = window.visualViewport?.height || window.innerHeight;
+      setMobileViewportH(Math.round(nextH));
+    };
+    syncHeight();
+    window.addEventListener('resize', syncHeight);
+    window.visualViewport?.addEventListener('resize', syncHeight);
+    return () => {
+      window.removeEventListener('resize', syncHeight);
+      window.visualViewport?.removeEventListener('resize', syncHeight);
+    };
+  }, [isOpen, isMobile]);
+
+  // Focus dialog controls when opening; return focus to Expand map button / card when closing.
   useEffect(() => {
     if (isOpen) {
       wasOpenRef.current = true;
@@ -685,7 +754,10 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
     } else if (wasOpenRef.current) {
       wasOpenRef.current = false;
       const raf = window.requestAnimationFrame(() => {
-        returnFocusRef.current?.focus();
+        const el = returnFocusRef.current;
+        if (el && el.isConnected && el.getClientRects().length > 0) {
+          el.focus();
+        }
       });
       return () => window.cancelAnimationFrame(raf);
     }
@@ -707,7 +779,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
 
   // Keep current stop visible inside scrollable stop list without jitter.
   useEffect(() => {
-    if (!isOpen || !activeStopItemRef.current) return;
+    if (!isOpen || (isMobile && !mobileStopsOpen) || !activeStopItemRef.current) return;
     const reduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
@@ -715,7 +787,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
       block: 'nearest',
       behavior: reduced ? 'auto' : 'smooth',
     });
-  }, [isOpen, stopIndex]);
+  }, [isOpen, isMobile, mobileStopsOpen, stopIndex]);
 
   if (!isOpen) return null;
 
@@ -728,10 +800,14 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
     geometryStatus === 'error' ||
     timeline.hasApproximateLeg ||
     (!geometry && geometryStatus !== 'loading');
+  const mapHeightPx = isMobile
+    ? Math.max(205, Math.min(300, Math.round(mobileViewportH * 0.35)))
+    : 440;
+  const showStopsDrawer = !isMobile || mobileStopsOpen;
 
   return (
     <div
-      className="ns-map-modal-backdrop"
+      className={isMobile ? 'ns-map-modal-backdrop mobile' : 'ns-map-modal-backdrop'}
       role="dialog"
       aria-modal="true"
       aria-labelledby="expanded-journey-map-title"
@@ -740,7 +816,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="ns-map-modal-card">
+      <div className={isMobile ? 'ns-map-modal-card mobile' : 'ns-map-modal-card'}>
         {/* Dialog Top Bar */}
         <div className="ns-map-modal-header">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
@@ -770,14 +846,14 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
             </div>
             <h3
               id="expanded-journey-map-title"
-              className="font-display"
-              style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#111315' }}
+              className="font-display ns-map-modal-title"
+              style={{ margin: 0, fontSize: isMobile ? 15.5 : 18, fontWeight: 700, color: '#111315' }}
             >
               {route.label} · {timeline.stops[0]?.stopName} → {timeline.stops[totalStops - 1]?.stopName}
             </h3>
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+          <div className="ns-map-modal-actions" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
             <div className="lang-pill-switch" role="group" aria-label="Map camera mode">
               <button
                 type="button"
@@ -811,7 +887,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
         </div>
 
         {/* Main Dialog Content Grid: Interactive Map + Simulation HUD / Stop List */}
-        <div className="ns-map-modal-body">
+        <div className={isMobile ? 'ns-map-modal-body mobile' : 'ns-map-modal-body'}>
           <div className="ns-map-stage-col">
             <LeafletRouteCanvas
               timeline={timeline}
@@ -822,24 +898,24 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               getSimulationSnapshot={getSimulationSnapshot}
               subscribeSimulation={subscribeSimulation}
               mapRole="expanded"
-              heightPx={440}
+              heightPx={mapHeightPx}
               onTileIssueChange={setTileErrors}
             />
 
             {/* Readable HUD + Simulation Controls */}
             <div className="ns-sim-hud">
               <div className="ns-sim-hud-top">
-                <div>
+                <div style={{ minWidth: 0 }}>
                   <div className="font-mono-code" style={{ fontSize: 11, fontWeight: 700, color: '#0F766E' }}>
                     Stop {boundedIdx + 1} of {totalStops}
                     {currentStop?.busNumber ? ` · Bus ${currentStop.busNumber}` : ''}
                     {isAnimating && upcomingTrans?.kind === 'walk' ? ' · Walking transfer' : ''}
                   </div>
-                  <div style={{ fontSize: 13.5, marginTop: 3, color: '#111315' }}>
+                  <div style={{ fontSize: 13.5, marginTop: 3, color: '#111315', overflowWrap: 'anywhere' }}>
                     <span style={{ color: '#4A5056' }}>{loc.currentLabel}: </span>
                     <strong>{currentStop?.stopName}</strong>
                   </div>
-                  <div style={{ fontSize: 12.5, marginTop: 2, color: '#4A5056' }}>
+                  <div style={{ fontSize: 12.5, marginTop: 2, color: '#4A5056', overflowWrap: 'anywhere' }}>
                     {nextStop ? (
                       <>
                         <span>{loc.nextLabel}: </span>
@@ -868,6 +944,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
 
               <div style={{ height: 6, borderRadius: 99, background: '#E6E2D8', overflow: 'hidden' }}>
                 <div
+                  className="ns-sim-progress-bar"
                   style={{
                     height: '100%',
                     borderRadius: 99,
@@ -878,13 +955,13 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
                 />
               </div>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              <div className="ns-sim-actions-row" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                 {!activeJourney ? (
                   <button
                     type="button"
                     className="cta-terracotta"
                     onClick={onStartJourney}
-                    style={{ flex: '1 1 190px', padding: '10px 15px', fontSize: 13 }}
+                    style={{ flex: '1 1 190px', padding: '10px 15px', fontSize: 13, minHeight: isMobile ? 44 : undefined }}
                   >
                     <Play size={14} fill="currentColor" />
                     <span>Start demo journey</span>
@@ -895,7 +972,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
                     className="cta-terracotta"
                     onClick={onAdvanceStop}
                     aria-busy={isAnimating}
-                    style={{ flex: '1 1 190px', padding: '10px 15px', fontSize: 13 }}
+                    style={{ flex: '1 1 190px', padding: '10px 15px', fontSize: 13, minHeight: isMobile ? 44 : undefined }}
                   >
                     <span>Simulate next stop</span>
                     <ArrowRight size={14} />
@@ -917,6 +994,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
                     fontSize: 12.5,
                     fontWeight: 700,
                     cursor: 'pointer',
+                    minHeight: isMobile ? 44 : undefined,
                   }}
                 >
                   I missed my stop
@@ -938,6 +1016,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
                       alignItems: 'center',
                       gap: 6,
                       cursor: 'pointer',
+                      minHeight: isMobile ? 44 : undefined,
                     }}
                   >
                     <Volume2 size={14} color="#0F766E" />
@@ -952,8 +1031,27 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
             </div>
           </div>
 
+          {isMobile && (
+            <button
+              type="button"
+              data-testid="mobile-all-stops-toggle"
+              aria-expanded={mobileStopsOpen}
+              onClick={() => setMobileStopsOpen((prev) => !prev)}
+              className="ns-mobile-stops-toggle"
+            >
+              <span className="font-mono-code" style={{ fontSize: 12, fontWeight: 700, color: '#111315' }}>
+                All stops ({totalStops})
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: '#4A5056' }}>
+                <span>{mobileStopsOpen ? 'Hide' : `Stop ${boundedIdx + 1} of ${totalStops}`}</span>
+                {mobileStopsOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              </span>
+            </button>
+          )}
+
           {/* Complete Ordered Stop List */}
-          <aside className="ns-map-stops-drawer" aria-label="Ordered journey stops">
+          {showStopsDrawer && (
+          <aside className={isMobile ? 'ns-map-stops-drawer mobile' : 'ns-map-stops-drawer'} aria-label="Ordered journey stops">
             <div className="ns-map-stops-head font-mono-code">
               <span>ORDERED STOPS ({totalStops})</span>
               <span>ESC TO CLOSE</span>
@@ -1048,6 +1146,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               })}
             </div>
           </aside>
+          )}
         </div>
       </div>
     </div>

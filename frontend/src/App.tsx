@@ -518,18 +518,46 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    fetchHealth()
-      .then((data) => {
-        if (!active) return;
-        setGtfsHealth(data);
-        if (!data.gtfs_ready && data.message) {
-          setError(data.message);
-          setStatus('GTFS setup required');
-        }
-      })
-      .catch(() => {
-        // Backend health check failure will surface on route search if unreachable.
-      });
+    let pollTimer: number | null = null;
+    let pollCount = 0;
+
+    const loadHealth = () => {
+      fetchHealth()
+        .then((data) => {
+          if (!active) return;
+          setGtfsHealth(data);
+          if (data.gtfs_ready) {
+            setError((prev) =>
+              prev && prev.toLowerCase().includes('gtfs') ? '' : prev,
+            );
+            setConfirmText((prev) =>
+              prev && prev.toLowerCase().includes('gtfs') ? '' : prev,
+            );
+            setStatus((prev) =>
+              prev === 'GTFS setup required' || prev === 'Importing BMTC GTFS…'
+                ? 'Ready when you are'
+                : prev,
+            );
+            return;
+          }
+          if (data.status === 'importing') {
+            setStatus('Importing BMTC GTFS…');
+            if (data.message) setConfirmText(data.message);
+            if (pollCount < 60) {
+              pollCount += 1;
+              pollTimer = window.setTimeout(loadHealth, 4000);
+            }
+          } else if (data.message) {
+            setError(data.message);
+            setStatus('GTFS setup required');
+          }
+        })
+        .catch(() => {
+          // Backend health check failure will surface on route search if unreachable.
+        });
+    };
+
+    loadHealth();
 
     const syncVoices = () => {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -543,6 +571,9 @@ export default function App() {
 
     return () => {
       active = false;
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+      }
       terminateActiveRecognition();
       stopAudioPlayback();
       if (lastKannadaAudioRef.current) {

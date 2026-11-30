@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import logging
 import os
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from app.gtfs_common import DEFAULT_DB_PATH
+from app.gtfs_common import DEFAULT_DB_PATH, DEFAULT_ZIP_PATH, SOURCE_FEED_URL
 from app.gtfs_geometry import compute_itinerary_geometry
+from app.gtfs_importer import download_gtfs_zip, import_gtfs_zip
 from app.gtfs_planner import (
     PlannerError,
     get_gtfs_health,
@@ -19,6 +23,8 @@ from app.gtfs_planner import (
     require_db,
     search_stops,
 )
+
+LOGGER = logging.getLogger("namma_safar.api")
 
 
 class PlanRequest(BaseModel):
@@ -70,12 +76,83 @@ def _resolve_db_path(app_instance: FastAPI) -> Path:
     return DEFAULT_DB_PATH
 
 
+def _resolve_zip_path(db_path: Path) -> Path:
+    env_zip = os.environ.get("SAFARSAATHI_GTFS_ZIP")
+    if env_zip:
+        return Path(env_zip)
+    if db_path != DEFAULT_DB_PATH:
+        return db_path.parent / "bus.zip"
+    return DEFAULT_ZIP_PATH
+
+
+def _parse_cors_origins() -> list[str]:
+    raw = os.environ.get("CORS_ALLOWED_ORIGINS", "")
+    parsed = [item.strip() for item in raw.split(",") if item.strip()]
+    if parsed:
+        return parsed
+    return [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+
+
+def _run_background_gtfs_bootstrap(app_instance: FastAPI) -> None:
+    bootstrap: dict[str, Any] = app_instance.state.gtfs_bootstrap
+    db_path = _resolve_db_path(app_instance)
+    zip_path = _resolve_zip_path(db_path)
+    feed_url = os.environ.get("SAFARSAATHI_GTFS_URL", SOURCE_FEED_URL).strip() or SOURCE_FEED_URL
+
+    try:
+        downloaded_from: Optional[str] = None
+        if not zip_path.exists():
+            bootstrap["stage"] = "downloading"
+            LOGGER.info("Downloading BMTC GTFS feed to %s", zip_path)
+            downloaded_from = download_gtfs_zip(zip_path, url=feed_url)
+
+        bootstrap["stage"] = "importing"
+        LOGGER.info("Importing GTFS archive %s into %s", zip_path, db_path)
+        import_gtfs_zip(
+            zip_path=zip_path,
+            db_path=db_path,
+            source_url=feed_url,
+            downloaded_from=downloaded_from,
+        )
+        bootstrap["state"] = "ready"
+        bootstrap["stage"] = None
+        bootstrap["error"] = None
+        LOGGER.info("GTFS bootstrap complete: %s", db_path)
+    except Exception as exc:
+        bootstrap["state"] = "error"
+        bootstrap["stage"] = None
+        bootstrap["error"] = str(exc)
+        LOGGER.warning("GTFS auto-bootstrap failed cleanly: %s", exc)
+
+
 def create_app(db_path: Optional[Path] = None) -> FastAPI:
-    application = FastAPI(title="SafarSaathi API", version="0.2.0")
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        auto_import = os.environ.get("SAFARSAATHI_AUTO_IMPORT_GTFS", "").strip().lower() in {"1", "true", "yes"}
+        if db_path is None and auto_import:
+            target_db = _resolve_db_path(app_instance)
+            if not target_db.exists() and app_instance.state.gtfs_bootstrap["state"] == "idle":
+                app_instance.state.gtfs_bootstrap["state"] = "importing"
+                thread = threading.Thread(
+                    target=_run_background_gtfs_bootstrap,
+                    args=(app_instance,),
+                    name="gtfs-bootstrap",
+                    daemon=True,
+                )
+                thread.start()
+        yield
+
+    application = FastAPI(title="SafarSaathi API", version="0.2.0", lifespan=lifespan)
     application.state.db_path = db_path
+    application.state.gtfs_bootstrap = {"state": "idle", "stage": None, "error": None}
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_origins=_parse_cors_origins(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -83,7 +160,22 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
 
     @application.get("/api/health")
     def health():
-        return get_gtfs_health(_resolve_db_path(application))
+        payload = get_gtfs_health(_resolve_db_path(application))
+        if not payload.get("gtfs_ready"):
+            bootstrap = getattr(application.state, "gtfs_bootstrap", {})
+            if bootstrap.get("state") == "importing":
+                stage = bootstrap.get("stage") or "importing"
+                payload["status"] = "importing"
+                payload["message"] = (
+                    "Downloading BMTC GTFS schedule feed for first run... The app will be ready shortly."
+                    if stage == "downloading"
+                    else "Importing BMTC GTFS schedule database into SQLite... Routes will enable automatically in a moment."
+                )
+            elif bootstrap.get("state") == "error" and bootstrap.get("error"):
+                payload["message"] = (
+                    f"{payload.get('message', '')} Auto-bootstrap error: {bootstrap['error']}"
+                ).strip()
+        return payload
 
     @application.get("/api/stops/search")
     def stops_search(
@@ -185,7 +277,10 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
     async def tts_kannada(request: KannadaTtsRequest):
         """Kannada-only fallback speech synthesis when browser SpeechSynthesis has no kn-IN voice."""
         allowed_voices = {"kn-IN-SapnaNeural", "kn-IN-GaganNeural"}
-        selected_voice = request.voice if request.voice in allowed_voices else "kn-IN-SapnaNeural"
+        default_voice = os.environ.get("DEFAULT_KN_TTS_VOICE", "kn-IN-SapnaNeural").strip()
+        if default_voice not in allowed_voices:
+            default_voice = "kn-IN-SapnaNeural"
+        selected_voice = request.voice if request.voice in allowed_voices else default_voice
         try:
             import edge_tts
 

@@ -18,6 +18,19 @@ SafarSaathi is an **independent commuter project** built for Bengaluru voice-fir
 - **Voice input/output:** Uses browser Web Speech APIs (`SpeechRecognition` / `speechSynthesis`) with `en-IN`, `hi-IN`, and `kn-IN` recognition locales, Hindi/Kannada phrase & case-suffix parsing, and Devanagari/Kannada stop transliteration. When the browser has no `kn-IN` speech voice installed (common on default Windows installs), Kannada audio automatically falls back to `POST /api/tts/kn` (`edge-tts` neural voice) instead of mispronouncing Kannada through an English/Hindi voice (requires internet access, or install Windows **Kannada** speech voices under Settings → Time & language → Speech).
 - **Direct + 1-transfer scope:** Returns up to 3 distinct itineraries (direct routes first; otherwise 1-transfer itineraries across matching `stop_id` or `transfers.txt` links).
 
+## Quick Start with Docker (One Command)
+
+No `.env` file or secret API keys are required. From the repository root:
+
+```bash
+docker compose up --build
+```
+
+Then open **http://localhost:3000** in Chrome.
+
+- **Automatic first-run GTFS setup:** On first start with an empty Docker volume, the backend binds immediately and automatically downloads & imports the public BMTC GTFS feed in the background while keeping the UI accessible (`namma_gtfs_data` persists the SQLite database across restarts).
+- **Optional environment variables:** See [`.env.example`](.env.example) if you want to customize `APP_PORT`, database paths, CORS origins, or the fallback Kannada voice. No OpenAI/Google/paid API keys are needed.
+
 ## Requirements
 
 - Python 3.10+ (verified on Python 3.13)

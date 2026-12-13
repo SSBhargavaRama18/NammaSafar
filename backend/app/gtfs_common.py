@@ -410,11 +410,11 @@ def indic_to_latin(text: str) -> str:
 def _strip_indic_case_suffix(norm_query: str) -> str:
     """Strip common Kannada/Hindi case suffixes when attached to a spoken stop name."""
     cleaned = norm_query
-    for sfx in ("ಯಿಂದ", "ನಿಂದ", "ದಿಂದ", "ಲ್ಲಿ", "ನಲ್ಲಿ", "ಗೆ", "ಕ್ಕೆ", "ವರೆಗೆ", "ತನಕ"):
+    for sfx in ("ಯಿಂದ", "ನಿಂದ", "ದಿಂದ", "ಮೂಲಕ", "ಲ್ಲಿ", "ನಲ್ಲಿ", "ಗೆ", "ಕ್ಕೆ", "ವರೆಗೆ", "ತನಕ"):
         if cleaned.endswith(sfx) and len(cleaned) > len(sfx) + 1:
             return cleaned[: -len(sfx)].strip()
     tokens = cleaned.split()
-    if len(tokens) >= 2 and tokens[-1] in ("से", "तक", "को", "में", "पर"):
+    if len(tokens) >= 2 and tokens[-1] in ("से", "तक", "को", "में", "पर", "होकर"):
         return " ".join(tokens[:-1]).strip()
     return cleaned
 

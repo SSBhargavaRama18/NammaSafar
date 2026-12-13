@@ -1968,6 +1968,248 @@ F25,R_M3,,,
         )
         self.assertEqual(st_missing, 422)
 
+    def test_unified_indian_tts_voices_and_cache(self) -> None:
+        _write_gtfs_zip(self.zip_path, _base_fixture_files())
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        recorded_calls: list[tuple[str, str, str]] = []
+
+        class _FakeCommunicate:
+            def __init__(self, text: str, voice: str, rate: str = "+0%") -> None:
+                recorded_calls.append((text, voice, rate))
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"ID3INDIAN_NEURAL_MP3"}
+
+        class _FakeEdgeTts:
+            Communicate = _FakeCommunicate
+
+        with patch.dict(sys.modules, {"edge_tts": _FakeEdgeTts}):
+            # en-IN default neural voice + BMTC/Kempegowda/Rupee pronunciation normalization
+            st_en, res_en = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "Take BMTC from Kempegowda for ₹40.", "lang": "en-IN"},
+            )
+            self.assertEqual(st_en, 200)
+            self.assertIn("audio/mpeg", res_en["content_type"])
+            self.assertEqual(res_en["raw_bytes"], b"ID3INDIAN_NEURAL_MP3")
+            self.assertEqual(
+                recorded_calls[-1],
+                ("Take B M T C from Kempegowda for 40 rupees.", "en-IN-NeerjaNeural", "-5%"),
+            )
+
+            # LRU cache hit: repeated identical payload must not invoke edge_tts again
+            call_count_before = len(recorded_calls)
+            st_en_cached, res_en_cached = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "Take BMTC from Kempegowda for ₹40.", "lang": "en-IN"},
+            )
+            self.assertEqual(st_en_cached, 200)
+            self.assertEqual(res_en_cached["raw_bytes"], b"ID3INDIAN_NEURAL_MP3")
+            self.assertEqual(len(recorded_calls), call_count_before)
+
+            # Optional explicit voice per locale
+            st_en_male, _ = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "Bus arrives in 5 minutes.", "lang": "en-IN", "voice": "en-IN-PrabhatNeural"},
+            )
+            self.assertEqual(st_en_male, 200)
+            self.assertEqual(recorded_calls[-1], ("Bus arrives in 5 minutes.", "en-IN-PrabhatNeural", "-5%"))
+
+            # hi-IN default & alternate voices + mixed English stop/date/route normalization into Devanagari
+            st_hi, _ = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "2026-12-13 के लिए Majestic से Electronic City बस 353-E ₹40", "lang": "hi-IN"},
+            )
+            self.assertEqual(st_hi, 200)
+            self.assertEqual(
+                recorded_calls[-1],
+                ("13 दिसंबर 2026 के लिए मैजेस्टिक से इलेक्ट्रॉनिक सिटी बस 353 ई 40 रुपये", "hi-IN-SwaraNeural", "-5%"),
+            )
+
+            st_hi_male, _ = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "अगला स्टॉप", "lang": "hi-IN", "voice": "hi-IN-MadhurNeural"},
+            )
+            self.assertEqual(st_hi_male, 200)
+            self.assertEqual(recorded_calls[-1], ("अगला स्टॉप", "hi-IN-MadhurNeural", "-5%"))
+
+            # kn-IN default & alternate voices + fallback English stop normalization into Kannada
+            st_kn, _ = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "Electronic City (30m) ಬಸ್ ಬಂದಿದೆ", "lang": "kn-IN"},
+            )
+            self.assertEqual(st_kn, 200)
+            self.assertEqual(
+                recorded_calls[-1],
+                ("ಎಲೆಕ್ಟ್ರಾನಿಕ್ ಸಿಟಿ (30 ನಿಮಿಷ) ಬಸ್ ಬಂದಿದೆ", "kn-IN-SapnaNeural", "-5%"),
+            )
+
+            st_kn_male, _ = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "ನಮಸ್ಕಾರ", "lang": "kn-IN", "voice": "kn-IN-GaganNeural"},
+            )
+            self.assertEqual(st_kn_male, 200)
+            self.assertEqual(recorded_calls[-1], ("ನಮಸ್ಕಾರ", "kn-IN-GaganNeural", "-5%"))
+
+            # Validation errors: invalid voice for language & unsupported language
+            st_bad_voice, res_bad_voice = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "Hello", "lang": "en-IN", "voice": "hi-IN-SwaraNeural"},
+            )
+            self.assertEqual(st_bad_voice, 400)
+            self.assertEqual(res_bad_voice["detail"]["code"], "INVALID_TTS_VOICE")
+
+            st_bad_lang, res_bad_lang = call_api(
+                app,
+                "POST",
+                "/api/tts",
+                json_body={"text": "Bonjour", "lang": "fr-FR"},
+            )
+            self.assertEqual(st_bad_lang, 400)
+            self.assertEqual(res_bad_lang["detail"]["code"], "UNSUPPORTED_TTS_LANG")
+
+    def test_gemini_assistant_tool_calls_guardrails_and_fallback(self) -> None:
+        _write_gtfs_zip(self.zip_path, _base_fixture_files())
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        import os
+        from types import SimpleNamespace
+
+        # 1. Domain guardrail refuses unrelated non-BMTC queries without invoking Gemini.
+        st_off, res_off = call_api(
+            app,
+            "POST",
+            "/api/assistant",
+            json_body={"message": "Write a Python script for quicksort and tell me the weather in Tokyo", "lang": "en-IN"},
+        )
+        self.assertEqual(st_off, 200)
+        self.assertEqual(res_off["source"], "fallback")
+        self.assertEqual(res_off["tools_used"], ["domain_guardrail"])
+        self.assertEqual(res_off["ui_action"]["type"], "NONE")
+        self.assertIn("NammaSafar", res_off["reply"])
+
+        # 2. Missing GEMINI_API_KEY gracefully falls back to deterministic BMTC policy & nearby lookup.
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
+            st_shakti, res_shakti = call_api(
+                app,
+                "POST",
+                "/api/assistant",
+                json_body={"message": "Is Shakti pass valid on Vajra AC?", "lang": "en-IN"},
+            )
+            self.assertEqual(st_shakti, 200)
+            self.assertEqual(res_shakti["source"], "fallback")
+            self.assertIn("NOT valid on Vajra", res_shakti["reply"])
+
+            st_near, res_near = call_api(
+                app,
+                "POST",
+                "/api/assistant",
+                json_body={"message": "Places to visit near Lalbagh", "lang": "en-IN"},
+            )
+            self.assertEqual(st_near, 200)
+            self.assertEqual(res_near["source"], "fallback")
+            self.assertIn("find_nearby_places", res_near["tools_used"])
+            self.assertIn("Lalbagh Botanical Garden", res_near["reply"])
+
+        # 3. Mocked Gemini client executes plan_bmtc_route & find_nearby_places tools against local GTFS DB.
+        recorded_models: list[str] = []
+
+        class _FakeModels:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_content(self, model: str, contents: Any, config: Any = None) -> Any:
+                recorded_models.append(model)
+                self.calls += 1
+                if self.calls == 1:
+                    fc1 = SimpleNamespace(
+                        name="plan_bmtc_route",
+                        args={
+                            "origin": "Alpha Hub",
+                            "destination": "Gamma Gate",
+                            "service_date": "2026-11-18",
+                            "departure_time": "08:00",
+                        },
+                    )
+                    fc2 = SimpleNamespace(name="find_nearby_places", args={"stop_name_or_id": "Lalbagh"})
+                    return SimpleNamespace(function_calls=[fc1, fc2], text="", candidates=[])
+                # Verify tool outputs were passed back in user turn.
+                last_parts = getattr(contents[-1], "parts", [])
+                self.assert_tool_parts_count = len(last_parts)
+                return SimpleNamespace(
+                    function_calls=[],
+                    text="Take BMTC 101 from Alpha Hub to Gamma Gate. Shakti ₹0 fare is valid on non-AC Ordinary buses.",
+                    candidates=[],
+                )
+
+        class _FakeClient:
+            def __init__(self, api_key: str) -> None:
+                self.api_key = api_key
+                self.models = _FakeModels()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-test-key", "GEMINI_MODEL": "gemini-4-hydrogen"}, clear=False):
+            with patch("app.assistant._create_genai_client", side_effect=lambda api_key: _FakeClient(api_key)):
+                st_gem, res_gem = call_api(
+                    app,
+                    "POST",
+                    "/api/assistant",
+                    json_body={
+                        "message": "Best bus from Alpha Hub to Gamma Gate and places near Lalbagh?",
+                        "lang": "en-IN",
+                        "history": [{"role": "user", "text": "Hi"}],
+                        "context": {"origin": "Alpha Hub"},
+                    },
+                )
+        self.assertEqual(st_gem, 200)
+        self.assertEqual(res_gem["source"], "gemini")
+        self.assertIn("plan_bmtc_route", res_gem["tools_used"])
+        self.assertIn("find_nearby_places", res_gem["tools_used"])
+        self.assertEqual(res_gem["ui_action"]["type"], "APPLY_ROUTE")
+        self.assertEqual(res_gem["ui_action"]["payload"]["origin"], "Alpha Hub")
+        self.assertEqual(res_gem["ui_action"]["payload"]["destination"], "Gamma Gate")
+        self.assertGreaterEqual(len(res_gem["ui_action"]["payload"]["plan_result"]["routes"]), 1)
+        self.assertEqual(recorded_models[0], "gemini-4-hydrogen")
+
+        # 4. When Gemini client raises an exception/timeout, /api/assistant degrades gracefully to fallback.
+        class _BrokenModels:
+            def generate_content(self, model: str, contents: Any, config: Any = None) -> Any:
+                raise RuntimeError("upstream rate limit")
+
+        class _BrokenClient:
+            def __init__(self, api_key: str) -> None:
+                self.models = _BrokenModels()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-test-key", "GEMINI_MODEL": "gemini-4-hydrogen"}, clear=False):
+            with patch("app.assistant._create_genai_client", side_effect=lambda api_key: _BrokenClient(api_key)):
+                st_fb, res_fb = call_api(
+                    app,
+                    "POST",
+                    "/api/assistant",
+                    json_body={"message": "Is Shakti pass valid on Vajra AC?", "lang": "en-IN"},
+                )
+        self.assertEqual(st_fb, 200)
+        self.assertEqual(res_fb["source"], "fallback")
+        self.assertIn("Vajra", res_fb["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

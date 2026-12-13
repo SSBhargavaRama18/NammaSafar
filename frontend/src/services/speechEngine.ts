@@ -41,20 +41,51 @@ export function getSpeechConstructor() {
   return win.SpeechRecognition || win.webkitSpeechRecognition;
 }
 
+export function getPreferredNeuralVoice(language: Language): { lang: Language; voice: string } {
+  if (language === 'hi-IN') {
+    return { lang: 'hi-IN', voice: 'hi-IN-SwaraNeural' };
+  }
+  if (language === 'kn-IN') {
+    return { lang: 'kn-IN', voice: 'kn-IN-SapnaNeural' };
+  }
+  return { lang: 'en-IN', voice: 'en-IN-NeerjaNeural' };
+}
+
 export function findBrowserVoice(
   voices: SpeechSynthesisVoice[],
   language: Language,
 ): SpeechSynthesisVoice | undefined {
+  const naturalIndianRe = /(natural|online|google|neerja|prabhat|swara|madhur|sapna|gagan|heera|ravi|india)/i;
+  const targetLower = language.toLowerCase();
   if (language === 'kn-IN') {
+    const knExactNat = voices.find(
+      (item) => item.lang.toLowerCase() === 'kn-in' && naturalIndianRe.test(item.name),
+    );
+    if (knExactNat) return knExactNat;
     const exactKn = voices.find((item) => item.lang.toLowerCase() === 'kn-in');
     if (exactKn) return exactKn;
     const prefixKn = voices.find((item) => item.lang.toLowerCase().startsWith('kn'));
     if (prefixKn) return prefixKn;
     return voices.find((item) => /kannada|ಕನ್ನಡ/i.test(item.name));
   }
+  if (language === 'hi-IN') {
+    const hiExactNat = voices.find(
+      (item) => item.lang.toLowerCase() === 'hi-in' && naturalIndianRe.test(item.name),
+    );
+    if (hiExactNat) return hiExactNat;
+    const exactHi = voices.find((item) => item.lang.toLowerCase() === 'hi-in');
+    if (exactHi) return exactHi;
+    const prefixHi = voices.find((item) => item.lang.toLowerCase().startsWith('hi'));
+    if (prefixHi) return prefixHi;
+    return voices.find((item) => /hindi|हिन्दी/i.test(item.name));
+  }
+  // en-IN: strictly prioritize Indian English / natural Indian voices before ever falling back.
   return (
-    voices.find((item) => item.lang.toLowerCase() === language.toLowerCase()) ||
-    voices.find((item) => item.lang.toLowerCase().startsWith(language.slice(0, 2).toLowerCase()))
+    voices.find((item) => item.lang.toLowerCase() === targetLower && naturalIndianRe.test(item.name)) ||
+    voices.find((item) => item.lang.toLowerCase() === targetLower) ||
+    voices.find((item) => /india|neerja|prabhat|ravi|heera/i.test(item.name) && item.lang.toLowerCase().startsWith('en')) ||
+    voices.find((item) => item.lang.toLowerCase() === 'en-gb') ||
+    voices.find((item) => item.lang.toLowerCase().startsWith('en'))
   );
 }
 
@@ -375,8 +406,8 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
       }
     }
     rest = stripTrailingHindiIntent(rest);
-    // Pattern 1: "<via + optional stay> होकर/रुककर <dest>" (supports multiple chained होकर hops)
-    const hiInlineVia = rest.match(/^(.+?)\s+(?:होकर|रुककर|रुक\s*कर|ठहरकर)\s+(.+)$/iu);
+    // Pattern 1: "<via + optional stay> होकर/रुककर/hokar/rukkar <dest>" (supports multiple chained होकर hops)
+    const hiInlineVia = rest.match(/^(.+?)\s+(?:होकर|रुककर|रुक\s*कर|ठहरकर|hokar|ho\s+kar|rukkar|ruk\s+kar|thaharkar)\s+(.+)$/iu);
     if (origin && hiInlineVia) {
       const viaStops = splitViaChunks(hiInlineVia[1]);
       const destination = stripTrailingHindiIntent(hiInlineVia[2]);
@@ -385,8 +416,8 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
       }
     }
     // Pattern 2: "<dest>, <via + optional stay> होकर/रुककर" or comma-separated 3rd-5th stops at end
-    const hiTrailingVia = rest.match(/^(.+?)(?:,|\s+via|\s+vihar|\s+वाया)\s*(.+?)\s*(?:होकर|रुककर|रुक\s*कर)?$/iu);
-    if (origin && hiTrailingVia && /(?:,|होकर|रुककर|रुक\s*कर|via|vihar|वाया)/iu.test(rest)) {
+    const hiTrailingVia = rest.match(/^(.+?)(?:,|\s+via|\s+vihar|\s+वाया)\s*(.+?)\s*(?:होकर|रुककर|रुक\s*कर|hokar|rukkar)?$/iu);
+    if (origin && hiTrailingVia && /(?:,|होकर|रुककर|रुक\s*कर|hokar|rukkar|via|vihar|वाया)/iu.test(rest)) {
       const destination = stripTrailingHindiIntent(hiTrailingVia[1]);
       const viaStops = splitViaChunks(hiTrailingVia[2]);
       if (destination && viaStops.length > 0) {
@@ -482,7 +513,7 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
         return finalizePlaces(origin, destination, viaStops);
       }
     }
-    const knInlineVia = restKn.match(/^(.+?)\s+(?:ಮೂಲಕ|ನಿಂತು)\s+(.+)$/u);
+    const knInlineVia = restKn.match(/^(.+?)(?:\u200c?|\s+)(?:ಮೂಲಕ|ನಿಂತು)\s+(.+)$/u);
     if (origin && knInlineVia) {
       const viaStops = splitViaChunks(knInlineVia[1]);
       const destination = stripKannadaDative(knInlineVia[2]);
@@ -502,16 +533,71 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
     if (origin && destination) return finalizePlaces(origin, destination);
   }
 
+  // Kanglish (Romanized Kannada): e.g. "Nanage Majestic inda Banashankari ge hogabeku"
+  const kanglishCleaned = cleaned
+    .replace(/^(?:(?:nanage|nanu|naanu|naavu|dayavittu|please)\s+)+/iu, '')
+    .replace(/(?:\s+(?:hogabeku|hogbeku|hogtini|hoguttene|hogona|talupabeku|bus\s+beku|bus\s+yavudu|bus))+$/iu, '')
+    .trim();
+  const kanglishMatch = kanglishCleaned.match(/^(.+?)\s+(?:inda|yinda|ninda)\s+(.+?)$/iu);
+  if (kanglishMatch) {
+    const origin = cleanSpokenSegment(kanglishMatch[1]);
+    const restKang = cleanSpokenSegment(kanglishMatch[2]);
+    const stripKanglishDative = (val: string) =>
+      cleanSpokenSegment(val.replace(/\s+(?:ge|kke|ige|varege|tanaka)$/iu, ''));
+    const kangTrailing = restKang.match(
+      /^(.+?)(?:,?\s*(?:mattu|nantara|and)?\s*(?:madhyadalli|madhye))\s+(.+?)(?:\s+(?:nillabeku|nintu))?$/iu,
+    );
+    if (origin && kangTrailing) {
+      const part1HasDative = /(?:\s+(?:ge|kke|ige|varege|tanaka))$/iu.test(kangTrailing[1].trim());
+      const part2HasDative = /(?:\s+(?:ge|kke|ige|varege|tanaka))$/iu.test(kangTrailing[2].trim());
+      const useFirstAsVia = !part1HasDative && part2HasDative;
+      const destination = stripKanglishDative(useFirstAsVia ? kangTrailing[2] : kangTrailing[1]);
+      const viaStops = splitViaChunks(useFirstAsVia ? kangTrailing[1] : kangTrailing[2]);
+      if (destination && viaStops.length > 0) {
+        return finalizePlaces(origin, destination, viaStops);
+      }
+    }
+    const kangInline = restKang.match(/^(.+?)\s+(?:moolaka|mulaka|nintu|via)\s+(.+)$/iu);
+    if (origin && kangInline) {
+      const viaStops = splitViaChunks(kangInline[1]);
+      const destination = stripKanglishDative(kangInline[2]);
+      if (destination && viaStops.length > 0) {
+        return finalizePlaces(origin, destination, viaStops);
+      }
+    }
+    const destination = stripKanglishDative(restKang);
+    if (origin && destination) return finalizePlaces(origin, destination);
+  }
+
   return null;
 }
 
 export function looksLikeRouteSentence(transcript: string): boolean {
   const cleaned = cleanSpokenSegment(transcript);
   if (!cleaned) return false;
+  if (looksLikeComplexAssistantQuestion(cleaned)) return false;
   const parsed = extractPlacesFromTranscript(cleaned);
   if (!parsed) return false;
   if (parsed.origin.toLowerCase() === parsed.destination.toLowerCase()) return false;
   return parsed.origin.length >= 2 && parsed.destination.length >= 2;
+}
+
+export function looksLikeComplexAssistantQuestion(transcript: string): boolean {
+  const cleaned = cleanSpokenSegment(transcript);
+  if (!cleaned) return false;
+  const policyOrPlaceRe =
+    /(?:\b(?:is\s+shakti|shakti\s+(?:scheme|pass|valid)|vajra\b|vayu\s+vajra|kia[-\s]?bus|\bac\s+bus|day\s+pass|monthly\s+pass|places\s+(?:to\s+visit\s+)?near|nearby\s+places|tourist|first\s+bus|last\s+bus|fare\s+between|how\s+much\s+(?:is|does|for)|can\s+i\s+use|valid\s+on|which\s+(?:bus|ac\s+bus)|what\s+buses|with\s+(?:a\s+)?\d+(?:\.\d+)?[\s-]*(?:hr|hrs|hour|hours|min|mins|minute|minutes)\s+halt)\b|शक्ति|वज्र|किराया\s+कितना|पास\s+मान्य|घूमने\s+की\s+जगह|ಶಕ್ತಿ|ವಜ್ರ|ದರ\s+ಎಷ್ಟು|ಪಾಸ್\s+ಮಾನ್ಯ|ನೋಡುವ\s+ಸ್ಥಳ)/iu;
+  if (policyOrPlaceRe.test(cleaned)) return true;
+
+  const hasQuestionCue =
+    /[?？]$/.test(transcript.trim()) ||
+    /^(?:why|what|which|when|how|can\s+i|is\s+there|is\s+|are\s+|do\s+i|does\s+|explain|compare|recommend|suggest|tell\s+me\s+about)\b/iu.test(
+      cleaned,
+    );
+  if (hasQuestionCue && !extractPlacesFromTranscript(cleaned)) {
+    return true;
+  }
+  return false;
 }
 
 export function extractSingleDestinationPhrase(transcript: string): string {

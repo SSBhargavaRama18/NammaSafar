@@ -645,3 +645,36 @@ export const LANGS: LanguageConfig[] = [
 export function getLanguageConfig(lang: Language): LanguageConfig {
   return LANGS.find((item) => item.id === lang) || LANGS[0];
 }
+
+export type AssistantUiActionType = 'APPLY_ROUTE' | 'APPLY_RECOVERY' | 'NONE';
+
+export type AssistantUiAction = {
+  type: AssistantUiActionType;
+  payload: {
+    origin?: string;
+    origin_stop_id?: string | null;
+    current_stop?: string;
+    destination?: string;
+    destination_stop_id?: string | null;
+    via_stops?: Array<{ stop: string; stay_minutes: number }>;
+    service_date?: string;
+    departure_time?: string;
+    plan_result?: PlanResponse;
+  } | null;
+};
+
+export type AssistantChatMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  ui_action?: AssistantUiAction;
+  tools_used?: string[];
+  source?: 'gemini' | 'fallback';
+};
+
+export type AssistantResponse = {
+  reply: string;
+  ui_action: AssistantUiAction;
+  tools_used: string[];
+  source: 'gemini' | 'fallback';
+};

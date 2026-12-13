@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 import logging
 import os
-import threading
-from contextlib import asynccontextmanager
 from pathlib import Path
+import re
+import threading
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query
@@ -12,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from app.assistant import run_gemini_assistant
 from app.attractions import find_nearby_attractions
 from app.gtfs_common import DEFAULT_DB_PATH, DEFAULT_ZIP_PATH, SOURCE_FEED_URL
 from app.gtfs_geometry import compute_itinerary_geometry
@@ -68,6 +71,254 @@ class RecoveryRequest(BaseModel):
 class KannadaTtsRequest(BaseModel):
     text: str = Field(min_length=1, max_length=1200)
     voice: str = Field(default="kn-IN-SapnaNeural", max_length=64)
+
+
+class TtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=1200)
+    lang: str = Field(default="en-IN", max_length=16)
+    voice: Optional[str] = Field(default=None, max_length=64)
+
+
+class AssistantRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1200)
+    lang: str = Field(default="en-IN", max_length=16)
+    history: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    context: Optional[dict[str, Any]] = None
+
+
+INDIAN_TTS_VOICES: dict[str, tuple[str, frozenset[str]]] = {
+    "en-IN": (
+        "en-IN-NeerjaNeural",
+        frozenset({"en-IN-NeerjaNeural", "en-IN-NeerjaExpressiveNeural", "en-IN-PrabhatNeural"}),
+    ),
+    "hi-IN": (
+        "hi-IN-SwaraNeural",
+        frozenset({"hi-IN-SwaraNeural", "hi-IN-MadhurNeural"}),
+    ),
+    "kn-IN": (
+        "kn-IN-SapnaNeural",
+        frozenset({"kn-IN-SapnaNeural", "kn-IN-GaganNeural"}),
+    ),
+}
+
+_TTS_CACHE_MAX = 128
+
+_EN_MONTHS: tuple[str, ...] = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+_HI_MONTHS: tuple[str, ...] = (
+    "जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून",
+    "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर",
+)
+_KN_MONTHS: tuple[str, ...] = (
+    "ಜನವರಿ", "ಫೆಬ್ರವರಿ", "ಮಾರ್ಚ್", "ಏಪ್ರಿಲ್", "ಮೇ", "ಜೂನ್",
+    "ಜುಲೈ", "ಆಗಸ್ಟ್", "ಸೆಪ್ಟೆಂಬರ್", "ಅಕ್ಟೋಬರ್", "ನವೆಂಬರ್", "ಡಿಸೆಂಬರ್",
+)
+
+_HI_LETTERS: dict[str, str] = {
+    "A": "ए", "B": "बी", "C": "सी", "D": "डी", "E": "ई", "F": "एफ", "G": "जी", "H": "एच", "I": "आई",
+    "J": "जे", "K": "के", "L": "एल", "M": "एम", "N": "एन", "O": "ओ", "P": "पी", "Q": "क्यू", "R": "आर",
+    "S": "एस", "T": "टी", "U": "यू", "V": "वी", "W": "डब्ल्यू", "X": "एक्स", "Y": "वाई", "Z": "ज़ेड",
+}
+_KN_LETTERS: dict[str, str] = {
+    "A": "ಎ", "B": "ಬಿ", "C": "ಸಿ", "D": "ಡಿ", "E": "ಈ", "F": "ಎಫ್", "G": "ಜಿ", "H": "ಎಚ್", "I": "ಐ",
+    "J": "ಜೆ", "K": "ಕೆ", "L": "ಎಲ್", "M": "ಎಂ", "N": "ಎನ್", "O": "ಓ", "P": "ಪಿ", "Q": "ಕ್ಯೂ", "R": "ಆರ್",
+    "S": "ಎಸ್", "T": "ಟಿ", "U": "ಯು", "V": "ವಿ", "W": "ಡಬ್ಲ್ಯೂ", "X": "ಎಕ್ಸ್", "Y": "ವೈ", "Z": "ಝೆಡ್",
+}
+
+_EN_TTS_PRONUNCIATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bNammaSafar\b", re.IGNORECASE), "Namma Safar"),
+    (re.compile(r"\bSafarSaathi\b", re.IGNORECASE), "Safar Saathi"),
+    (re.compile(r"\bBMTC\b", re.IGNORECASE), "B M T C"),
+    (re.compile(r"\bKBS\b", re.IGNORECASE), "K B S"),
+    (re.compile(r"\bBTM\b", re.IGNORECASE), "B T M"),
+    (re.compile(r"\bHSR\b", re.IGNORECASE), "H S R"),
+    (re.compile(r"\bKR\s+Market\b", re.IGNORECASE), "K R Market"),
+    (re.compile(r"\bKR\s+Puram\b", re.IGNORECASE), "K R Puram"),
+    (re.compile(r"\bRR\s+Nagar\b", re.IGNORECASE), "R R Nagar"),
+    (re.compile(r"\bKempegowda\b", re.IGNORECASE), "Kempegowda"),
+    (re.compile(r"\bYelahanka\b", re.IGNORECASE), "Yelahanka"),
+    (re.compile(r"\bKengeri\b", re.IGNORECASE), "Kengeri"),
+    (re.compile(r"\bBanashankari\b", re.IGNORECASE), "Banashankari"),
+    (re.compile(r"₹\s*(\d+(?:\.\d+)?)"), r"\1 rupees"),
+    (re.compile(r"\b(\d+)\s*m\b"), r"\1 minutes"),
+    (re.compile(r"\b(\d+)-([A-Za-z])\b"), r"\1 \2"),
+)
+
+_HI_TTS_TRANSLIT_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"\b{re.escape(src)}\b", re.IGNORECASE), dst)
+    for src, dst in (
+        ("Kempegowda Bus Station", "केम्पेगौड़ा बस स्टेशन"),
+        ("Central Silk Board", "सेंट्रल सिल्क बोर्ड"),
+        ("Electronic City", "इलेक्ट्रॉनिक सिटी"),
+        ("NammaSafar", "नम्मा सफ़र"),
+        ("SafarSaathi", "सफ़र साथी"),
+        ("Metro Station", "मेट्रो स्टेशन"),
+        ("Bus Station", "बस स्टेशन"),
+        ("Bus Stand", "बस स्टैंड"),
+        ("Silk Board", "सिल्क बोर्ड"),
+        ("KR Market", "के आर मार्केट"),
+        ("KR Puram", "के आर पुरम"),
+        ("RR Nagar", "आर आर नगर"),
+        ("Banashankari", "बनशंकरी"),
+        ("Basavanagudi", "बसवनगुडी"),
+        ("Malleshwaram", "मल्लेश्वरम"),
+        ("Marathahalli", "मराठहल्ली"),
+        ("Yeshwanthpur", "यशवंतपुर"),
+        ("Bommanahalli", "बोम्मनहल्ली"),
+        ("Channasandra", "चन्नासंद्रा"),
+        ("Uttarahalli", "उत्तरहल्ली"),
+        ("Shivajinagar", "शिवाजीनगर"),
+        ("Shantinagar", "शांतिनगर"),
+        ("Koramangala", "कोरमंगला"),
+        ("Indiranagara", "इंदिरानगर"),
+        ("Indiranagar", "इंदिरानगर"),
+        ("Vijayanagar", "विजयनगर"),
+        ("Rajajinagar", "राजाजीनगर"),
+        ("Jayanagara", "जयनगर"),
+        ("Jayanagar", "जयनगर"),
+        ("Whitefield", "व्हाइटफील्ड"),
+        ("Kempegowda", "केम्पेगौड़ा"),
+        ("Yelahanka", "येलहंका"),
+        ("Bellandur", "बेलंदूर"),
+        ("Majestic", "मैजेस्टिक"),
+        ("Madiwala", "मडीवाला"),
+        ("Kengeri", "केंगेरी"),
+        ("Hebbala", "हेब्बल"),
+        ("Hebbal", "हेब्बल"),
+        ("Recover", "रिकवर"),
+        ("Terminal", "टर्मिनल"),
+        ("Hospital", "हॉस्पिटल"),
+        ("Towards", "की ओर"),
+        ("BMTC", "बी एम टी सी"),
+        ("KBS", "के बी एस"),
+        ("BTM", "बी टी एम"),
+        ("HSR", "एच एस आर"),
+        ("Vajra", "वज्र"),
+        ("Layout", "लेआउट"),
+        ("Circle", "सर्कल"),
+        ("Depot", "डिपो"),
+        ("Phase", "फेज़"),
+        ("Stage", "स्टेज"),
+        ("Cross", "क्रॉस"),
+        ("Gate", "गेट"),
+        ("Road", "रोड"),
+        ("Bus", "बस"),
+        ("Stop", "स्टॉप"),
+    )
+)
+
+_KN_TTS_TRANSLIT_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"\b{re.escape(src)}\b", re.IGNORECASE), dst)
+    for src, dst in (
+        ("Kempegowda Bus Station", "ಕೆಂಪೇಗೌಡ ಬಸ್ ನಿಲ್ದಾಣ"),
+        ("Central Silk Board", "ಸೆಂಟ್ರಲ್ ಸಿಲ್ಕ್ ಬೋರ್ಡ್"),
+        ("Electronic City", "ಎಲೆಕ್ಟ್ರಾನಿಕ್ ಸಿಟಿ"),
+        ("NammaSafar", "ನಮ್ಮ ಸಫರ್"),
+        ("SafarSaathi", "ಸಫರ್ ಸಾಥಿ"),
+        ("Metro Station", "ಮೆಟ್ರೋ ನಿಲ್ದಾಣ"),
+        ("Bus Station", "ಬಸ್ ನಿಲ್ದಾಣ"),
+        ("Bus Stand", "ಬಸ್ ಸ್ಟ್ಯಾಂಡ್"),
+        ("Silk Board", "ಸಿಲ್ಕ್ ಬೋರ್ಡ್"),
+        ("KR Market", "ಕೆ ಆರ್ ಮಾರ್ಕೆಟ್"),
+        ("KR Puram", "ಕೆ ಆರ್ ಪುರಂ"),
+        ("RR Nagar", "ಆರ್ ಆರ್ ನಗರ"),
+        ("Banashankari", "ಬನಶಂಕರಿ"),
+        ("Basavanagudi", "ಬಸವನಗುಡಿ"),
+        ("Malleshwaram", "ಮಲ್ಲೇಶ್ವರಂ"),
+        ("Marathahalli", "ಮಾರತಹಳ್ಳಿ"),
+        ("Yeshwanthpur", "ಯಶವಂತಪುರ"),
+        ("Bommanahalli", "ಬೊಮ್ಮನಹಳ್ಳಿ"),
+        ("Channasandra", "ಚನ್ನಸಂದ್ರ"),
+        ("Uttarahalli", "ಉತ್ತರಹಳ್ಳಿ"),
+        ("Shivajinagar", "ಶಿವಾಜಿನಗರ"),
+        ("Shantinagar", "ಶಾಂತಿನಗರ"),
+        ("Koramangala", "ಕೋರಮಂಗಲ"),
+        ("Indiranagara", "ಇಂದಿರಾನಗರ"),
+        ("Indiranagar", "ಇಂದಿರಾನಗರ"),
+        ("Vijayanagar", "ವಿಜಯನಗರ"),
+        ("Rajajinagar", "ರಾಜಾಜಿನಗರ"),
+        ("Jayanagara", "ಜಯನಗರ"),
+        ("Jayanagar", "ಜಯನಗರ"),
+        ("Whitefield", "ವೈಟ್‌ಫೀಲ್ಡ್"),
+        ("Kempegowda", "ಕೆಂಪೇಗೌಡ"),
+        ("Yelahanka", "ಯಲಹಂಕ"),
+        ("Bellandur", "ಬೆಳ್ಳಂದೂರು"),
+        ("Majestic", "ಮೆಜೆಸ್ಟಿಕ್"),
+        ("Madiwala", "ಮಡಿವಾಳ"),
+        ("Kengeri", "ಕೆಂಗೇರಿ"),
+        ("Hebbala", "ಹೆಬ್ಬಾಳ"),
+        ("Hebbal", "ಹೆಬ್ಬಾಳ"),
+        ("Recover", "ರಿಕವರ್"),
+        ("Hospital", "ಆಸ್ಪತ್ರೆ"),
+        ("BMTC", "ಬಿ ಎಂ ಟಿ ಸಿ"),
+        ("KBS", "ಕೆ ಬಿ ಎಸ್"),
+        ("BTM", "ಬಿ ಟಿ ಎಂ"),
+        ("HSR", "ಎಚ್ ಎಸ್ ಆರ್"),
+        ("Layout", "ಲೇಔಟ್"),
+        ("Circle", "ಸರ್ಕಲ್"),
+        ("Depot", "ಡಿಪೋ"),
+        ("Phase", "ಫೇಸ್"),
+        ("Stage", "ಸ್ಟೇಜ್"),
+        ("Cross", "ಕ್ರಾಸ್"),
+        ("Gate", "ಗೇಟ್"),
+        ("Road", "ರೋಡ್"),
+    )
+)
+
+
+def _format_iso_dates_for_speech(text: str, lang: str) -> str:
+    months = _HI_MONTHS if lang == "hi-IN" else _KN_MONTHS if lang == "kn-IN" else _EN_MONTHS
+
+    def _repl(match: re.Match[str]) -> str:
+        year, month_s, day_s = match.group(1), match.group(2), match.group(3)
+        month_idx = int(month_s) - 1
+        day_num = int(day_s)
+        if 0 <= month_idx < 12:
+            return f"{day_num} {months[month_idx]} {year}"
+        return match.group(0)
+
+    return re.sub(r"\b(20\d{2})-(\d{2})-(\d{2})\b", _repl, text)
+
+
+def normalize_tts_text_for_lang(text: str, lang: str) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    cleaned = cleaned.replace("·", ", ")
+    if lang == "hi-IN":
+        cleaned = _format_iso_dates_for_speech(cleaned, lang)
+        cleaned = cleaned.replace("->", " से ").replace("→", " से ")
+        cleaned = re.sub(r"₹\s*(\d+(?:\.\d+)?)", r"\1 रुपये", cleaned)
+        cleaned = re.sub(r"\b(\d+)\s*m\b", r"\1 मिनट", cleaned)
+        cleaned = re.sub(r"\(([^)/]+)/([^)]+)\)", r", \1, \2", cleaned)
+        for pattern, repl in _HI_TTS_TRANSLIT_RULES:
+            cleaned = pattern.sub(repl, cleaned)
+        cleaned = re.sub(
+            r"\b(\d+)-([A-Za-z])\b",
+            lambda m: f"{m.group(1)} {_HI_LETTERS.get(m.group(2).upper(), m.group(2))}",
+            cleaned,
+        )
+    elif lang == "kn-IN":
+        cleaned = _format_iso_dates_for_speech(cleaned, lang)
+        cleaned = cleaned.replace("->", " ಗೆ ").replace("→", " ಗೆ ")
+        cleaned = re.sub(r"₹\s*(\d+(?:\.\d+)?)", r"\1 ರೂಪಾಯಿ", cleaned)
+        cleaned = re.sub(r"\b(\d+)\s*m\b", r"\1 ನಿಮಿಷ", cleaned)
+        cleaned = re.sub(r"\(([A-Za-z][^)/]*)/([A-Za-z][^)]*)\)", r", \1, \2", cleaned)
+        for pattern, repl in _KN_TTS_TRANSLIT_RULES:
+            cleaned = pattern.sub(repl, cleaned)
+        cleaned = re.sub(
+            r"\b(\d+)-([A-Za-z])\b",
+            lambda m: f"{m.group(1)} {_KN_LETTERS.get(m.group(2).upper(), m.group(2))}",
+            cleaned,
+        )
+    elif lang == "en-IN":
+        cleaned = _format_iso_dates_for_speech(cleaned, lang)
+        cleaned = cleaned.replace("->", " to ").replace("→", " to ")
+        for pattern, repl in _EN_TTS_PRONUNCIATION_RULES:
+            cleaned = pattern.sub(repl, cleaned)
+        cleaned = re.sub(r"\(([^)/]+)/([^)]+)\)", r", \1, \2", cleaned)
+    cleaned = re.sub(r"\s+,", ",", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 class GeometryLegRequest(BaseModel):
@@ -177,6 +428,7 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
     application = FastAPI(title="SafarSaathi API", version="0.2.0", lifespan=lifespan)
     application.state.db_path = db_path
     application.state.gtfs_bootstrap = {"state": "idle", "stage": None, "error": None}
+    tts_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
     application.add_middleware(
         CORSMiddleware,
         allow_origins=_parse_cors_origins(),
@@ -380,37 +632,119 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             "attractions": items,
         }
 
+    async def _synthesize_edge_tts(tts_text: str, selected_voice: str, rate: str, error_code: str, error_msg: str) -> Response:
+        cache_key = (selected_voice, f"{rate}:{tts_text}")
+        cached = tts_cache.get(cache_key)
+        if cached is not None:
+            tts_cache.move_to_end(cache_key)
+            return Response(content=cached, media_type="audio/mpeg")
+        last_exc: Optional[Exception] = None
+        for _attempt in range(2):
+            try:
+                import edge_tts
+
+                communicator = edge_tts.Communicate(tts_text, selected_voice, rate=rate)
+                chunks: list[bytes] = []
+                async for item in communicator.stream():
+                    if item.get("type") == "audio":
+                        chunks.append(item["data"])
+                if not chunks:
+                    raise RuntimeError("Empty audio stream returned.")
+                audio_bytes = b"".join(chunks)
+                tts_cache[cache_key] = audio_bytes
+                tts_cache.move_to_end(cache_key)
+                while len(tts_cache) > _TTS_CACHE_MAX:
+                    tts_cache.popitem(last=False)
+                return Response(content=audio_bytes, media_type="audio/mpeg")
+            except Exception as exc:
+                last_exc = exc
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": error_code,
+                "message": error_msg,
+                "reason": str(last_exc or "TTS synthesis failed"),
+            },
+        ) from last_exc
+
+    @application.post("/api/tts")
+    async def tts_unified(request: TtsRequest):
+        """Synthesize natural Indian-accent neural speech across en-IN, hi-IN, and kn-IN."""
+        lang = request.lang.strip()
+        if lang not in INDIAN_TTS_VOICES:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "UNSUPPORTED_TTS_LANG",
+                    "message": f"Unsupported TTS language '{request.lang}'. Allowed: en-IN, hi-IN, kn-IN.",
+                },
+            )
+        default_voice, allowed_voices = INDIAN_TTS_VOICES[lang]
+        if lang == "kn-IN":
+            env_kn = os.environ.get("DEFAULT_KN_TTS_VOICE", default_voice).strip()
+            if env_kn in allowed_voices:
+                default_voice = env_kn
+        if request.voice is not None and request.voice.strip():
+            req_voice = request.voice.strip()
+            if req_voice not in allowed_voices:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "INVALID_TTS_VOICE",
+                        "message": f"Voice '{req_voice}' is not allowed for {lang}.",
+                        "allowed_voices": sorted(allowed_voices),
+                    },
+                )
+            selected_voice = req_voice
+        else:
+            selected_voice = default_voice
+
+        normalized_text = normalize_tts_text_for_lang(request.text, lang)
+        return await _synthesize_edge_tts(
+            normalized_text,
+            selected_voice,
+            rate="-5%",
+            error_code="TTS_UNAVAILABLE",
+            error_msg="Indian neural speech synthesis is temporarily unavailable.",
+        )
+
     @application.post("/api/tts/kn")
     async def tts_kannada(request: KannadaTtsRequest):
-        """Kannada-only fallback speech synthesis when browser SpeechSynthesis has no kn-IN voice."""
-        allowed_voices = {"kn-IN-SapnaNeural", "kn-IN-GaganNeural"}
+        """Kannada-only backward-compatible TTS alias."""
+        _, allowed_voices = INDIAN_TTS_VOICES["kn-IN"]
         default_voice = os.environ.get("DEFAULT_KN_TTS_VOICE", "kn-IN-SapnaNeural").strip()
         if default_voice not in allowed_voices:
             default_voice = "kn-IN-SapnaNeural"
         selected_voice = request.voice if request.voice in allowed_voices else default_voice
-        try:
-            import edge_tts
+        normalized_text = normalize_tts_text_for_lang(request.text, "kn-IN")
+        return await _synthesize_edge_tts(
+            normalized_text,
+            selected_voice,
+            rate="-6%",
+            error_code="KN_TTS_UNAVAILABLE",
+            error_msg=(
+                "Kannada voice fallback could not synthesize audio. "
+                "Install the Windows Kannada speech voice or check internet connectivity."
+            ),
+        )
 
-            communicator = edge_tts.Communicate(request.text, selected_voice, rate="-6%")
-            chunks: list[bytes] = []
-            async for item in communicator.stream():
-                if item.get("type") == "audio":
-                    chunks.append(item["data"])
-            if not chunks:
-                raise RuntimeError("Empty audio stream returned.")
-            return Response(content=b"".join(chunks), media_type="audio/mpeg")
-        except Exception as exc:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "KN_TTS_UNAVAILABLE",
-                    "message": (
-                        "Kannada voice fallback could not synthesize audio. "
-                        "Install the Windows Kannada speech voice or check internet connectivity."
-                    ),
-                    "reason": str(exc),
-                },
-            ) from exc
+    @application.post("/api/assistant")
+    def assistant(request: AssistantRequest):
+        """Grounded Tier-2 Gemini BMTC Co-Pilot with GTFS tool calls and deterministic fallback."""
+        try:
+            conn, _ = require_db(_resolve_db_path(application))
+        except PlannerError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
+        try:
+            return run_gemini_assistant(
+                conn,
+                message=request.message,
+                lang=request.lang,
+                history=request.history,
+                context=request.context,
+            )
+        finally:
+            conn.close()
 
     return application
 

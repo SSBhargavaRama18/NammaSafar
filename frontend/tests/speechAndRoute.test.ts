@@ -7,8 +7,11 @@ import {
   buildRouteSummarySpeech,
   extractPlacesFromTranscript,
   extractViaStopPhrase,
+  findBrowserVoice,
   formatSpokenFare,
+  getPreferredNeuralVoice,
   isStandaloneViaCommand,
+  looksLikeComplexAssistantQuestion,
   looksLikeRouteSentence,
   normalizeSpokenPlaceName,
 } from '../src/services/speechEngine';
@@ -690,4 +693,79 @@ test('free-speech natural language, Indian-English quirks, typo tolerance, and W
   assert.equal(looksLikeRouteSentence('Basavanagudi'), false);
   assert.equal(looksLikeRouteSentence('Central Silk Board'), false);
   assert.equal(looksLikeRouteSentence('Kempegowda Bus Station(Majestic/KBS)'), false);
+});
+
+test('trilingual code-switched voice parsing, attached Kannada suffixes, and Indian neural voices', () => {
+  // Mixed-script Hindi + English stop names and Hinglish
+  assert.deepEqual(extractPlacesFromTranscript('मुझे Majestic से Banashankari जाना है'), {
+    origin: 'Majestic',
+    destination: 'Banashankari',
+  });
+  assert.deepEqual(extractPlacesFromTranscript('Mujhe Majestic se Banashankari jana hai'), {
+    origin: 'Majestic',
+    destination: 'Banashankari',
+  });
+
+  // Mixed-script Kannada + English stop names and Kanglish (including optional via stop)
+  assert.deepEqual(extractPlacesFromTranscript('ನನಗೆ Majestic ಇಂದ Banashankari ಗೆ ಹೋಗಬೇಕು'), {
+    origin: 'Majestic',
+    destination: 'Banashankari',
+  });
+  assert.deepEqual(extractPlacesFromTranscript('Nanage Majestic inda Banashankari ge hogabeku'), {
+    origin: 'Majestic',
+    destination: 'Banashankari',
+  });
+  assert.deepEqual(
+    extractPlacesFromTranscript('Nanage Majestic inda Koramangala madhyadalli Banashankari ge hogabeku'),
+    {
+      origin: 'Majestic',
+      destination: 'Banashankari',
+      viaStops: [{ stop: 'Koramangala', stayMinutes: 30 }],
+    },
+  );
+
+  // Attached Kannada case suffixes written without spaces
+  assert.deepEqual(extractPlacesFromTranscript('ಮೆಜೆಸ್ಟಿಕ್ನಿಂದ ಬನಶಂಕರಿಗೆ'), {
+    origin: 'ಮೆಜೆಸ್ಟಿಕ್',
+    destination: 'ಬನಶಂಕರಿ',
+  });
+
+  // Preferred Indian-accent neural voices for all three locales
+  assert.deepEqual(getPreferredNeuralVoice('en-IN'), { lang: 'en-IN', voice: 'en-IN-NeerjaNeural' });
+  assert.deepEqual(getPreferredNeuralVoice('hi-IN'), { lang: 'hi-IN', voice: 'hi-IN-SwaraNeural' });
+  assert.deepEqual(getPreferredNeuralVoice('kn-IN'), { lang: 'kn-IN', voice: 'kn-IN-SapnaNeural' });
+
+  // Browser fallback voice selection prefers Indian / Natural voices over US voices
+  const fakeVoices = [
+    { name: 'Microsoft David Desktop - English (United States)', lang: 'en-US' },
+    { name: 'Microsoft Hazel Desktop - English (Great Britain)', lang: 'en-GB' },
+    { name: 'Microsoft Neerja Online (Natural) - English (India)', lang: 'en-IN' },
+    { name: 'Microsoft Swara Online (Natural) - Hindi (India)', lang: 'hi-IN' },
+    { name: 'Microsoft Sapna Online (Natural) - Kannada (India)', lang: 'kn-IN' },
+  ] as SpeechSynthesisVoice[];
+  assert.equal(findBrowserVoice(fakeVoices, 'en-IN')?.lang, 'en-IN');
+  assert.equal(findBrowserVoice(fakeVoices, 'hi-IN')?.lang, 'hi-IN');
+  assert.equal(findBrowserVoice(fakeVoices, 'kn-IN')?.lang, 'kn-IN');
+});
+
+test('Tier-2 Gemini complex-question routing leaves Tier-1 direct route & recovery commands fast', () => {
+  assert.equal(looksLikeComplexAssistantQuestion('Majestic to Electronic City'), false);
+  assert.equal(
+    looksLikeComplexAssistantQuestion('I want to go to basanangudi to kengeri and in between I have to halt at jayanagar'),
+    false,
+  );
+  assert.equal(looksLikeComplexAssistantQuestion('Kengeri to Banashankari via Jayanagar for 1 hour'), false);
+
+  // Complex, policy, nearby-places, and ambiguous multi-part queries escalate cleanly to Tier-2 Co-Pilot
+  assert.equal(
+    looksLikeComplexAssistantQuestion('Which AC bus goes from Kengeri to MG Road and is Shakti scheme valid?'),
+    true,
+  );
+  assert.equal(
+    looksLikeComplexAssistantQuestion('Plan a trip to Banashankari with a 1-hour halt at Jayanagar'),
+    true,
+  );
+  assert.equal(looksLikeComplexAssistantQuestion('Is Shakti pass valid on Vajra AC?'), true);
+  assert.equal(looksLikeComplexAssistantQuestion('Places to visit near Lalbagh'), true);
+  assert.equal(looksLikeRouteSentence('Which AC bus goes from Kengeri to MG Road and is Shakti scheme valid?'), false);
 });

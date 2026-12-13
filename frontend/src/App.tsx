@@ -21,6 +21,7 @@ import {
 import { AcousticCommandDeck } from './components/AcousticCommandDeck';
 import { ConductorTicketContext, ConductorTicketModal } from './components/ConductorTicketModal';
 import { AttractionTripPreview } from './components/ExploreNearbyPanel';
+import { GeminiChatbotDrawer } from './components/GeminiChatbotDrawer';
 import { JourneySchematicCard } from './components/JourneySchematicCard';
 import { MobileCommuterView, MobileTab } from './components/MobileCommuterView';
 import { ExpandedRouteMapModal, GeometryLoadStatus } from './components/RouteJourneyMap';
@@ -38,22 +39,27 @@ import {
   findBrowserVoice,
   formatBusNumberForKannadaSpeech,
   formatDateForKannadaSpeech,
+  getPreferredNeuralVoice,
   getSpeechConstructor,
   isStandaloneViaCommand,
+  looksLikeComplexAssistantQuestion,
   looksLikeRouteSentence,
   normalizeSpokenPlaceName,
   parseRouteApiPayload,
   PlannerApiError,
 } from './services/speechEngine';
 import {
+  askAssistant,
   fetchHealth,
   fetchPlanMulti,
   fetchPlanOrRecover,
   fetchRouteGeometry,
   searchStopsApi,
-  synthesizeKannadaTtsBlob,
+  synthesizeIndianTtsBlob,
 } from './services/transitApi';
 import {
+  AssistantChatMessage,
+  AssistantUiAction,
   AttractionItem,
   getLanguageConfig,
   GpsAlertBanner,
@@ -104,6 +110,8 @@ export {
   findBrowserVoice,
   formatBusNumberForKannadaSpeech,
   formatDateForKannadaSpeech,
+  getPreferredNeuralVoice,
+  looksLikeComplexAssistantQuestion,
   looksLikeRouteSentence,
   normalizeSpokenPlaceName,
   parseRouteApiPayload,
@@ -188,8 +196,8 @@ export default function App() {
 
   // Voice & TTS state
   const [listening, setListening] = useState(false);
-  const [voiceTarget, setVoiceTarget] = useState<'full' | 'origin' | 'destination' | 'via'>('full');
-  const voiceTargetRef = useRef<'full' | 'origin' | 'destination' | 'via'>('full');
+  const [voiceTarget, setVoiceTarget] = useState<'full' | 'origin' | 'destination' | 'via' | 'chatbot'>('full');
+  const voiceTargetRef = useRef<'full' | 'origin' | 'destination' | 'via' | 'chatbot'>('full');
   const viaVoiceIndexRef = useRef<number | null>(null);
   const [listeningViaIdx, setListeningViaIdx] = useState<number | null>(null);
   const originStateRef = useRef({ text: '', stopId: null as string | null });
@@ -207,6 +215,21 @@ export default function App() {
   const [error, setError] = useState('');
   const [confirmText, setConfirmText] = useState('');
   const [pendingConfirm, setPendingConfirm] = useState<'plan' | 'recovery' | null>(null);
+
+  // Grounded Gemini Tier-2 AI Co-Pilot drawer state
+  const [chatbotOpen, setChatbotOpen] = useState(false);
+  const chatbotOpenRef = useRef(false);
+  const [chatbotMessages, setChatbotMessages] = useState<AssistantChatMessage[]>([]);
+  const chatbotMessagesRef = useRef<AssistantChatMessage[]>([]);
+  const [chatbotLoading, setChatbotLoading] = useState(false);
+  const [chatbotSpeakReplies, setChatbotSpeakReplies] = useState(true);
+  const [chatbotInterimText, setChatbotInterimText] = useState('');
+  const [chatbotVoiceError, setChatbotVoiceError] = useState('');
+  const [chatbotVoiceLoop, setChatbotVoiceLoop] = useState(false);
+  const chatbotVoiceLoopRef = useRef(false);
+  const chatbotInputRef = useRef<HTMLInputElement | null>(null);
+  const assistantAbortRef = useRef<AbortController | null>(null);
+  const onSpeechEndFollowUpRef = useRef<(() => void) | null>(null);
   const [speechConfirm, setSpeechConfirm] = useState<{
     source: 'mic' | 'dictation';
     origin: string;
@@ -252,10 +275,12 @@ export default function App() {
   const destSeqRef = useRef(0);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeAudioUrlRef = useRef<string | null>(null);
-  const lastKannadaAudioRef = useRef<{ text: string; url: string } | null>(null);
+  const ttsAudioCacheRef = useRef<Map<string, string>>(new Map());
   const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsSeqRef = useRef(0);
   const speechTimerRef = useRef<number | null>(null);
+  const silenceTimerRef = useRef<number | null>(null);
+  const voiceResolveSeqRef = useRef(0);
 
   const geometryAbortRef = useRef<AbortController | null>(null);
   const geometrySeqRef = useRef(0);
@@ -470,6 +495,7 @@ export default function App() {
 
   function stopAudioPlayback() {
     ttsSeqRef.current += 1;
+    onSpeechEndFollowUpRef.current = null;
     clearSpeechProgressTimer();
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
@@ -479,13 +505,11 @@ export default function App() {
     if (activeAudioRef.current) {
       const prevAudio = activeAudioRef.current;
       prevAudio.onplaying = null;
+      prevAudio.ontimeupdate = null;
       prevAudio.onended = null;
       prevAudio.onerror = null;
       prevAudio.pause();
       activeAudioRef.current = null;
-    }
-    if (activeAudioUrlRef.current && activeAudioUrlRef.current !== lastKannadaAudioRef.current?.url) {
-      URL.revokeObjectURL(activeAudioUrlRef.current);
     }
     activeAudioUrlRef.current = null;
     setSpeaking(false);
@@ -493,93 +517,13 @@ export default function App() {
     setSpeechProgressIndex(0);
   }
 
-  function playKannadaAudioUrl(text: string, url: string, rateOverride: number, seq: number) {
+  function speakViaBrowserSynthesis(
+    text: string,
+    targetLanguage: Language,
+    rateOverride: number,
+    seq: number,
+  ) {
     if (seq !== ttsSeqRef.current) return;
-    const playbackRate = rateOverride < 0.9 ? 0.9 : 1.0;
-    const audio = new Audio(url);
-    activeAudioUrlRef.current = url;
-    activeAudioRef.current = audio;
-    audio.playbackRate = playbackRate;
-    audio.onplaying = () => {
-      if (seq !== ttsSeqRef.current) return;
-      setSpeaking(true);
-      startKaraokeProgress(text, playbackRate);
-    };
-    audio.onended = () => {
-      if (seq !== ttsSeqRef.current) return;
-      clearSpeechProgressTimer();
-      setSpeaking(false);
-      setSpeechProgressIndex(0);
-      activeAudioRef.current = null;
-    };
-    audio.onerror = () => {
-      if (seq !== ttsSeqRef.current) return;
-      clearSpeechProgressTimer();
-      setSpeaking(false);
-      activeAudioRef.current = null;
-      setVoiceBackendNote(
-        'ಕನ್ನಡ ಧ್ವನಿ ಪ್ಲೇ ಆಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ ಅಥವಾ Windows ನಲ್ಲಿ Kannada ಧ್ವನಿ ಪರಿಶೀಲಿಸಿ.',
-      );
-    };
-    void audio.play().catch((playErr: unknown) => {
-      if (seq !== ttsSeqRef.current) return;
-      clearSpeechProgressTimer();
-      setSpeaking(false);
-      activeAudioRef.current = null;
-      const errName = (playErr as { name?: string })?.name || '';
-      if (errName === 'NotAllowedError') {
-        setVoiceBackendNote(
-          'ಬ್ರೌಸರ್ ಸ್ವಯಂ-ಧ್ವನಿಯನ್ನು ನಿರ್ಬಂಧಿಸಿದೆ. ಕನ್ನಡ ಧ್ವನಿಯನ್ನು ಕೇಳಲು “ಮಾರ್ಗ ಕೇಳಿ” ಅಥವಾ “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ.',
-        );
-      } else {
-        setVoiceBackendNote(
-          'ಕನ್ನಡ ಧ್ವನಿ ಪ್ಲೇ ಆಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ ಅಥವಾ Windows ನಲ್ಲಿ Kannada ಧ್ವನಿ ಪರಿಶೀಲಿಸಿ.',
-        );
-      }
-    });
-  }
-
-  function speakKannadaViaBackend(text: string, rateOverride: number, seq: number) {
-    if (seq !== ttsSeqRef.current) return;
-    setSpeaking(true);
-    startKaraokeProgress(text, 0.94);
-
-    if (lastKannadaAudioRef.current && lastKannadaAudioRef.current.text === text) {
-      playKannadaAudioUrl(text, lastKannadaAudioRef.current.url, rateOverride, seq);
-      return;
-    }
-
-    const controller = new AbortController();
-    ttsAbortRef.current = controller;
-
-    void synthesizeKannadaTtsBlob(text, controller.signal)
-      .then((blob) => {
-        if (controller.signal.aborted || seq !== ttsSeqRef.current) return;
-        if (lastKannadaAudioRef.current) {
-          URL.revokeObjectURL(lastKannadaAudioRef.current.url);
-        }
-        const url = URL.createObjectURL(blob);
-        lastKannadaAudioRef.current = { text, url };
-        playKannadaAudioUrl(text, url, rateOverride, seq);
-      })
-      .catch((err) => {
-        if (seq !== ttsSeqRef.current || (err as { name?: string })?.name === 'AbortError') return;
-        clearSpeechProgressTimer();
-        setSpeaking(false);
-        setVoiceBackendNote(
-          'ಈಗ ಕನ್ನಡ ಧ್ವನಿ ಸೇವೆ ಲಭ್ಯವಿಲ್ಲ (ಆಫ್‌ಲೈನ್ ಅಥವಾ ಸರ್ವರ್ ದೋಷ). ದಯವಿಟ್ಟು “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ ಅಥವಾ Windows ನಲ್ಲಿ Kannada ಧ್ವನಿ ಸೇರಿಸಿ.',
-        );
-      });
-  }
-
-  function speak(text: string, targetLanguage: Language, enabled: boolean, rateOverride = speechRate) {
-    stopAudioPlayback();
-    setVoiceBackendNote('');
-    if (!enabled || !text.trim()) return;
-
-    setLastSpokenText(text);
-    const seq = ttsSeqRef.current;
-
     const voices =
       availableVoices.length > 0
         ? availableVoices
@@ -587,57 +531,39 @@ export default function App() {
           ? window.speechSynthesis.getVoices()
           : [];
 
-    if (targetLanguage === 'kn-IN') {
-      const knVoice = findBrowserVoice(voices, 'kn-IN');
-      if (knVoice && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        try {
-          setSpeaking(true);
-          startKaraokeProgress(text, rateOverride);
-          const utterance = new SpeechSynthesisUtterance(text);
-          utterance.lang = knVoice.lang || 'kn-IN';
-          utterance.voice = knVoice;
-          utterance.rate = rateOverride;
-          utterance.onend = () => {
-            if (seq !== ttsSeqRef.current) return;
-            clearSpeechProgressTimer();
-            setSpeaking(false);
-          };
-          utterance.onerror = (event) => {
-            if (seq !== ttsSeqRef.current) return;
-            clearSpeechProgressTimer();
-            if (event.error === 'canceled' || event.error === 'interrupted') {
-              setSpeaking(false);
-              return;
-            }
-            speakKannadaViaBackend(text, rateOverride, seq);
-          };
-          window.speechSynthesis.speak(utterance);
-          return;
-        } catch {
-          clearSpeechProgressTimer();
-          speakKannadaViaBackend(text, rateOverride, seq);
-          return;
-        }
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      setSpeaking(false);
+      if (targetLanguage === 'kn-IN') {
+        setVoiceBackendNote(
+          'ಈಗ ಕನ್ನಡ ಧ್ವನಿ ಸೇವೆ ಲಭ್ಯವಿಲ್ಲ (ಆಫ್‌ಲೈನ್ ಅಥವಾ ಸರ್ವರ್ ದೋಷ). ದಯವಿಟ್ಟು “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ.',
+        );
       }
-
-      // Browser has no Kannada voice: use backend Kannada-only neural TTS fallback.
-      speakKannadaViaBackend(text, rateOverride, seq);
       return;
     }
 
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const voice = findBrowserVoice(voices, targetLanguage);
+    if (targetLanguage === 'kn-IN' && !voice) {
+      setSpeaking(false);
+      setVoiceBackendNote(
+        'ಈಗ ಕನ್ನಡ ಧ್ವನಿ ಸೇವೆ ಲಭ್ಯವಿಲ್ಲ (ಆಫ್‌ಲೈನ್ ಅಥವಾ ಸರ್ವರ್ ದೋಷ). ದಯವಿಟ್ಟು “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ ಅಥವಾ Windows ನಲ್ಲಿ Kannada ಧ್ವನಿ ಸೇರಿಸಿ.',
+      );
+      return;
+    }
+
     try {
       setSpeaking(true);
       startKaraokeProgress(text, rateOverride);
       const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = targetLanguage;
+      utterance.lang = voice?.lang || targetLanguage;
       utterance.rate = rateOverride;
-      const voice = findBrowserVoice(voices, targetLanguage);
       if (voice) utterance.voice = voice;
       utterance.onend = () => {
         if (seq !== ttsSeqRef.current) return;
         clearSpeechProgressTimer();
         setSpeaking(false);
+        const followUp = onSpeechEndFollowUpRef.current;
+        onSpeechEndFollowUpRef.current = null;
+        followUp?.();
       };
       utterance.onerror = () => {
         if (seq !== ttsSeqRef.current) return;
@@ -649,6 +575,133 @@ export default function App() {
       clearSpeechProgressTimer();
       setSpeaking(false);
     }
+  }
+
+  function playNeuralAudioUrl(
+    text: string,
+    url: string,
+    targetLanguage: Language,
+    rateOverride: number,
+    seq: number,
+    isAutoGreeting: boolean,
+  ) {
+    if (seq !== ttsSeqRef.current) return;
+    const playbackRate = rateOverride < 0.9 ? 0.9 : 1.0;
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    const audio = new Audio(url);
+    activeAudioUrlRef.current = url;
+    activeAudioRef.current = audio;
+    audio.preservesPitch = true;
+    audio.playbackRate = playbackRate;
+    audio.onplaying = () => {
+      if (seq !== ttsSeqRef.current) return;
+      setSpeaking(true);
+      startKaraokeProgress(text, playbackRate);
+    };
+    audio.ontimeupdate = () => {
+      if (seq !== ttsSeqRef.current || words.length <= 1) return;
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        clearSpeechProgressTimer();
+        const ratio = Math.max(0, Math.min(0.999, audio.currentTime / audio.duration));
+        setSpeechProgressIndex(Math.min(words.length - 1, Math.floor(ratio * words.length)));
+      }
+    };
+    audio.onended = () => {
+      if (seq !== ttsSeqRef.current) return;
+      clearSpeechProgressTimer();
+      setSpeaking(false);
+      setSpeechProgressIndex(0);
+      activeAudioRef.current = null;
+      const followUp = onSpeechEndFollowUpRef.current;
+      onSpeechEndFollowUpRef.current = null;
+      followUp?.();
+    };
+    audio.onerror = () => {
+      if (seq !== ttsSeqRef.current) return;
+      clearSpeechProgressTimer();
+      activeAudioRef.current = null;
+      speakViaBrowserSynthesis(text, targetLanguage, rateOverride, seq);
+    };
+    void audio.play().catch((playErr: unknown) => {
+      if (seq !== ttsSeqRef.current) return;
+      clearSpeechProgressTimer();
+      activeAudioRef.current = null;
+      const errName = (playErr as { name?: string })?.name || '';
+      if (errName === 'NotAllowedError') {
+        setSpeaking(false);
+        if (!isAutoGreeting && targetLanguage === 'kn-IN') {
+          setVoiceBackendNote(
+            'ಬ್ರೌಸರ್ ಸ್ವಯಂ-ಧ್ವನಿಯನ್ನು ನಿರ್ಬಂಧಿಸಿದೆ. ಕನ್ನಡ ಧ್ವನಿಯನ್ನು ಕೇಳಲು “ಮಾರ್ಗ ಕೇಳಿ” ಅಥವಾ “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ.',
+          );
+        }
+      } else {
+        speakViaBrowserSynthesis(text, targetLanguage, rateOverride, seq);
+      }
+    });
+  }
+
+  function speakViaBackend(
+    text: string,
+    targetLanguage: Language,
+    rateOverride: number,
+    seq: number,
+    isAutoGreeting: boolean,
+  ) {
+    if (seq !== ttsSeqRef.current) return;
+    const { voice } = getPreferredNeuralVoice(targetLanguage);
+    const cacheKey = `${targetLanguage}|${voice}|${text}`;
+    const cachedUrl = ttsAudioCacheRef.current.get(cacheKey);
+    if (cachedUrl) {
+      setSpeaking(true);
+      startKaraokeProgress(text, rateOverride);
+      playNeuralAudioUrl(text, cachedUrl, targetLanguage, rateOverride, seq, isAutoGreeting);
+      return;
+    }
+
+    setSpeaking(true);
+    startKaraokeProgress(text, rateOverride);
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
+
+    void synthesizeIndianTtsBlob(text, targetLanguage, controller.signal, voice)
+      .then((blob) => {
+        if (controller.signal.aborted || seq !== ttsSeqRef.current) return;
+        const url = URL.createObjectURL(blob);
+        const cache = ttsAudioCacheRef.current;
+        if (cache.size >= 32) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey) {
+            const oldestUrl = cache.get(oldestKey);
+            if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+            cache.delete(oldestKey);
+          }
+        }
+        cache.set(cacheKey, url);
+        playNeuralAudioUrl(text, url, targetLanguage, rateOverride, seq, isAutoGreeting);
+      })
+      .catch((err) => {
+        if (seq !== ttsSeqRef.current || (err as { name?: string })?.name === 'AbortError') return;
+        clearSpeechProgressTimer();
+        speakViaBrowserSynthesis(text, targetLanguage, rateOverride, seq);
+      });
+  }
+
+  function speak(
+    text: string,
+    targetLanguage: Language,
+    enabled: boolean,
+    rateOverride = speechRate,
+    onFinished?: () => void,
+  ) {
+    stopAudioPlayback();
+    setVoiceBackendNote('');
+    if (!enabled || !text.trim()) return;
+
+    onSpeechEndFollowUpRef.current = onFinished || null;
+    setLastSpokenText(text);
+    const seq = ttsSeqRef.current;
+    const isAutoGreeting = text === LANGS.find((l) => l.id === targetLanguage)?.greeting;
+    speakViaBackend(text, targetLanguage, rateOverride, seq, isAutoGreeting);
   }
 
   useEffect(() => {
@@ -711,10 +764,10 @@ export default function App() {
       }
       terminateActiveRecognition();
       stopAudioPlayback();
-      if (lastKannadaAudioRef.current) {
-        URL.revokeObjectURL(lastKannadaAudioRef.current.url);
-        lastKannadaAudioRef.current = null;
+      for (const cachedUrl of ttsAudioCacheRef.current.values()) {
+        URL.revokeObjectURL(cachedUrl);
       }
+      ttsAudioCacheRef.current.clear();
       if (typeof window !== 'undefined') {
         window.speechSynthesis?.removeEventListener?.('voiceschanged', syncVoices);
       }
@@ -722,6 +775,7 @@ export default function App() {
       destAbortRef.current?.abort();
       viaAbortRef.current?.abort();
       geometryAbortRef.current?.abort();
+      assistantAbortRef.current?.abort();
       if (dictationDebounceRef.current !== null) {
         window.clearTimeout(dictationDebounceRef.current);
       }
@@ -1194,7 +1248,7 @@ export default function App() {
     text: string,
     confidence = 1,
     alternatives?: SpeechRecognitionResultLike[],
-    targetOverride?: 'full' | 'origin' | 'destination' | 'via',
+    targetOverride?: 'full' | 'origin' | 'destination' | 'via' | 'chatbot',
     viaIdxOverride?: number | null,
     inputSource: 'mic' | 'dictation' | 'shortcut' = 'mic',
   ) {
@@ -1220,6 +1274,13 @@ export default function App() {
     const activeDest = destStateRef.current.text;
     const activeDestId = destStateRef.current.stopId;
     const activeRecovery = recoveryModeRef.current;
+
+    if (targetMode === 'chatbot') {
+      setChatbotInterimText('');
+      setChatbotVoiceError('');
+      void openAndAskAssistant(cleaned, true);
+      return;
+    }
 
     if (targetMode === 'via' || (targetMode === 'full' && !activeRecovery && (activeOrigin.trim() || activeOriginId) && (activeDest.trim() || activeDestId) && isStandaloneViaCommand(cleaned))) {
       const parsedVias = extractViaStopPhrase(cleaned);
@@ -1364,6 +1425,15 @@ export default function App() {
       return;
     }
 
+    if (
+      targetMode === 'full' &&
+      inputSource !== 'shortcut' &&
+      looksLikeComplexAssistantQuestion(cleaned)
+    ) {
+      void openAndAskAssistant(cleaned);
+      return;
+    }
+
     const found = extractPlacesFromTranscript(cleaned);
     const recPhrase = activeRecovery ? (extractRecoveryStopPhrase(cleaned) || cleaned) : '';
     const singlePhrase = !found && !activeRecovery ? extractSingleDestinationPhrase(cleaned) : '';
@@ -1471,6 +1541,12 @@ export default function App() {
         });
         setStatus('Confirm detected stops');
         speak(confirmMsg, language, voiceEnabled);
+        void autoResolveParsedStops(
+          found.origin,
+          found.destination,
+          nextViaList,
+          inputSource === 'dictation' ? 'dictation' : 'mic',
+        );
       }
       return;
     }
@@ -1553,6 +1629,11 @@ export default function App() {
       // Fall through to prompt below.
     }
 
+    if (inputSource !== 'shortcut' && cleaned.split(/\s+/).length >= 3) {
+      void openAndAskAssistant(cleaned);
+      return;
+    }
+
     const fallbackMsg =
       language === 'hi-IN'
         ? 'दोनों स्टॉप समझ नहीं आए। कृपया “मैजेस्टिक से इलेक्ट्रॉनिक सिटी जाना है” बोलें या नीचे लिखें।'
@@ -1569,7 +1650,92 @@ export default function App() {
     );
   }
 
+  async function autoResolveParsedStops(
+    originQuery: string,
+    destQuery: string,
+    viaList: ViaStopInput[],
+    sourceKind: 'mic' | 'dictation',
+  ) {
+    const resolveSeq = ++voiceResolveSeqRef.current;
+    try {
+      const [oHits, dHits, ...viaHitLists] = await Promise.all([
+        searchStopsApi(originQuery, 8),
+        searchStopsApi(destQuery, 8),
+        ...viaList.map((v) => searchStopsApi(v.stop, 8)),
+      ]);
+      if (resolveSeq !== voiceResolveSeqRef.current) return;
+
+      let resolvedOriginName = originQuery;
+      if (oHits.length > 0) {
+        const topO = oHits[0];
+        if ((topO.duplicate_name_count ?? 1) <= 1) {
+          resolvedOriginName = topO.display_name || topO.stop_name;
+          setOrigin(resolvedOriginName);
+          setOriginStopId(topO.stop_id);
+          originStateRef.current = { text: resolvedOriginName, stopId: topO.stop_id };
+        } else {
+          setAmbiguousOrigin(oHits);
+        }
+      }
+
+      let resolvedDestName = destQuery;
+      if (dHits.length > 0) {
+        const topD = dHits[0];
+        if ((topD.duplicate_name_count ?? 1) <= 1) {
+          resolvedDestName = topD.display_name || topD.stop_name;
+          setDestination(resolvedDestName);
+          setDestinationStopId(topD.stop_id);
+          destStateRef.current = { text: resolvedDestName, stopId: topD.stop_id };
+        } else {
+          setAmbiguousDest(dHits);
+        }
+      }
+
+      const resolvedViaNames: string[] = [];
+      const ambigViaMap: Record<number, StopCandidate[]> = {};
+      if (viaList.length > 0) {
+        const updatedViaList = viaList.map((item, idx) => {
+          const vHits = viaHitLists[idx] || [];
+          if (vHits.length > 0) {
+            const topV = vHits[0];
+            if ((topV.duplicate_name_count ?? 1) <= 1) {
+              const name = topV.display_name || topV.stop_name;
+              resolvedViaNames.push(name);
+              return { ...item, stop: name, stop_id: topV.stop_id };
+            }
+            ambigViaMap[idx] = vHits;
+          }
+          resolvedViaNames.push(item.stop);
+          return item;
+        });
+        viaStopsRef.current = updatedViaList;
+        setViaStops(updatedViaList);
+        if (Object.keys(ambigViaMap).length > 0) {
+          setAmbiguousVia(ambigViaMap);
+        }
+      }
+
+      setSpeechConfirm((prev) =>
+        prev
+          ? {
+              ...prev,
+              source: sourceKind,
+              origin: resolvedOriginName,
+              viaStops: resolvedViaNames,
+              destination: resolvedDestName,
+            }
+          : prev,
+      );
+    } catch {
+      // Non-fatal: manual/confirm route search still runs backend resolution cleanly.
+    }
+  }
+
   function terminateActiveRecognition() {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
     recognitionSessionSeqRef.current += 1;
     const prev = recognitionRef.current;
     if (prev) {
@@ -1586,13 +1752,18 @@ export default function App() {
   }
 
   function startListening(
-    targetMode: 'full' | 'origin' | 'destination' | 'via' = 'full',
+    targetMode: 'full' | 'origin' | 'destination' | 'via' | 'chatbot' = 'full',
     viaIdx: number | null = null,
   ) {
     terminateActiveRecognition();
     const sessionSeq = recognitionSessionSeqRef.current;
-    setError('');
-    setConfirmText('');
+    if (targetMode === 'chatbot') {
+      setChatbotVoiceError('');
+      setChatbotInterimText('');
+    } else {
+      setError('');
+      setConfirmText('');
+    }
     if (targetMode === 'full') {
       setTranscript('');
     }
@@ -1607,31 +1778,66 @@ export default function App() {
       viaVoiceIndexRef.current = null;
       setVoiceTarget('full');
       setListeningViaIdx(null);
-      setError(
-        'Built-in browser SpeechRecognition is unavailable here. Use the Wispr Flow / dictation box above (focused for you) or Google Chrome.',
-      );
-      window.setTimeout(() => {
-        const refToFocus = isMobileViewport ? mobileDictationInputRef.current : desktopDictationInputRef.current;
-        refToFocus?.focus();
-      }, 20);
+      if (targetMode === 'chatbot') {
+        setChatbotVoiceError('Browser Web Speech is unavailable here — box is focused for Wispr Flow or typing.');
+        window.setTimeout(() => chatbotInputRef.current?.focus(), 20);
+      } else {
+        setError(
+          'Built-in browser SpeechRecognition is unavailable here. Use the Wispr Flow / dictation box above (focused for you) or Google Chrome.',
+        );
+        window.setTimeout(() => {
+          const refToFocus = isMobileViewport ? mobileDictationInputRef.current : desktopDictationInputRef.current;
+          refToFocus?.focus();
+        }, 20);
+      }
       return;
     }
     try {
       const recognition = new SpeechRecognition();
       let gotFinalResult = false;
       let hadError = false;
+      let committed = false;
       let latestSnapshot: {
         rawPrimary: string;
         finalConfidence: number;
         alternatives: SpeechRecognitionResultLike[];
       } | null = null;
 
+      const commitBufferedSpeech = () => {
+        if (silenceTimerRef.current !== null) {
+          window.clearTimeout(silenceTimerRef.current);
+          silenceTimerRef.current = null;
+        }
+        if (committed || sessionSeq !== recognitionSessionSeqRef.current) return;
+        if (!latestSnapshot?.rawPrimary) return;
+        committed = true;
+        gotFinalResult = true;
+        setListening(false);
+        const snap = latestSnapshot;
+        if (recognitionRef.current === recognition) {
+          recognition.onresult = null;
+          recognition.onerror = null;
+          recognition.onend = null;
+          recognitionRef.current = null;
+          try {
+            recognition.stop();
+          } catch {
+            // Ignore if recognition already stopped.
+          }
+        }
+        void handleTranscript(snap.rawPrimary, snap.finalConfidence, snap.alternatives, targetMode, viaIdx, 'mic');
+      };
+
       recognition.lang = language;
-      recognition.continuous = false;
+      recognition.continuous = true;
       recognition.interimResults = true;
       recognition.maxAlternatives = 5;
       recognition.onresult = (event) => {
-        if (sessionSeq !== recognitionSessionSeqRef.current) return;
+        if (sessionSeq !== recognitionSessionSeqRef.current || committed) return;
+        if (silenceTimerRef.current !== null) {
+          window.clearTimeout(silenceTimerRef.current);
+          silenceTimerRef.current = null;
+        }
         const combinedPrimaryParts: string[] = [];
         let confSum = 0;
         let confCount = 0;
@@ -1668,29 +1874,28 @@ export default function App() {
           .filter((item) => Boolean(item.transcript));
         const finalConfidence = confCount > 0 ? confSum / confCount : 1;
         latestSnapshot = { rawPrimary, finalConfidence, alternatives };
-        setTranscript(rawPrimary);
+        if (targetMode === 'chatbot') {
+          setChatbotInterimText(rawPrimary);
+        } else {
+          setTranscript(rawPrimary);
+        }
 
         if (allFinal) {
-          gotFinalResult = true;
-          void handleTranscript(rawPrimary, finalConfidence, alternatives, targetMode, viaIdx, 'mic');
+          // Wait ~850ms of trailing silence so mid-sentence pauses do not prematurely cut off dictation.
+          silenceTimerRef.current = window.setTimeout(() => {
+            silenceTimerRef.current = null;
+            commitBufferedSpeech();
+          }, 850);
         }
       };
       recognition.onerror = (event) => {
         if (sessionSeq !== recognitionSessionSeqRef.current) return;
+        if (silenceTimerRef.current !== null) {
+          window.clearTimeout(silenceTimerRef.current);
+          silenceTimerRef.current = null;
+        }
         if (event.error === 'aborted' && latestSnapshot?.rawPrimary) {
-          gotFinalResult = true;
-          setListening(false);
-          if (recognitionRef.current === recognition) {
-            recognitionRef.current = null;
-          }
-          void handleTranscript(
-            latestSnapshot.rawPrimary,
-            latestSnapshot.finalConfidence,
-            latestSnapshot.alternatives,
-            targetMode,
-            viaIdx,
-            'mic',
-          );
+          commitBufferedSpeech();
           return;
         }
         hadError = true;
@@ -1710,7 +1915,15 @@ export default function App() {
             'Browser SpeechRecognition could not reach its speech service (common on Edge/offline). Use the Wispr Flow / dictation box above — it is focused for you.',
           aborted: currentLanguage.retry,
         };
-        setError(messages[event.error] || currentLanguage.retry);
+        setError(targetMode === 'chatbot' ? '' : (messages[event.error] || currentLanguage.retry));
+        if (targetMode === 'chatbot') {
+          setChatbotInterimText('');
+          setChatbotVoiceError(
+            event.error === 'network' || event.error === 'service-not-allowed' || event.error === 'not-allowed'
+              ? 'Browser mic blocked/offline — focus is in the box below so you can use Wispr Flow or type.'
+              : currentLanguage.retry,
+          );
+        }
         setListening(false);
         if (recognitionRef.current === recognition) {
           recognitionRef.current = null;
@@ -1718,27 +1931,27 @@ export default function App() {
         setStatus('Voice input unavailable');
         if (event.error === 'network' || event.error === 'service-not-allowed' || event.error === 'not-allowed') {
           window.setTimeout(() => {
-            const refToFocus = isMobileViewport ? mobileDictationInputRef.current : desktopDictationInputRef.current;
-            refToFocus?.focus();
+            if (targetMode === 'chatbot') {
+              chatbotInputRef.current?.focus();
+            } else {
+              const refToFocus = isMobileViewport ? mobileDictationInputRef.current : desktopDictationInputRef.current;
+              refToFocus?.focus();
+            }
           }, 20);
         }
       };
       recognition.onend = () => {
         if (sessionSeq !== recognitionSessionSeqRef.current) return;
+        if (silenceTimerRef.current !== null) {
+          window.clearTimeout(silenceTimerRef.current);
+          silenceTimerRef.current = null;
+        }
         if (recognitionRef.current === recognition) {
           recognitionRef.current = null;
         }
         setListening(false);
         if (!gotFinalResult && latestSnapshot?.rawPrimary) {
-          gotFinalResult = true;
-          void handleTranscript(
-            latestSnapshot.rawPrimary,
-            latestSnapshot.finalConfidence,
-            latestSnapshot.alternatives,
-            targetMode,
-            viaIdx,
-            'mic',
-          );
+          commitBufferedSpeech();
           return;
         }
         if (!gotFinalResult && !hadError) {
@@ -1746,7 +1959,12 @@ export default function App() {
           viaVoiceIndexRef.current = null;
           setVoiceTarget('full');
           setListeningViaIdx(null);
-          setError(currentLanguage.retry);
+          if (targetMode === 'chatbot') {
+            setChatbotInterimText('');
+            setChatbotVoiceError(currentLanguage.retry);
+          } else {
+            setError(currentLanguage.retry);
+          }
           setStatus('Voice input unavailable');
           return;
         }
@@ -1762,7 +1980,9 @@ export default function App() {
             ? 'Listening for origin…'
             : targetMode === 'via'
               ? `Listening for via stop${viaIdx !== null ? ` ${viaIdx + 1}` : ''}…`
-              : 'Listening…',
+              : targetMode === 'chatbot'
+                ? 'Listening for AI Co-Pilot…'
+                : 'Listening…',
       );
     } catch {
       if (sessionSeq !== recognitionSessionSeqRef.current) return;
@@ -1770,12 +1990,20 @@ export default function App() {
       viaVoiceIndexRef.current = null;
       setVoiceTarget('full');
       setListeningViaIdx(null);
-      setError('Could not start the microphone. Allow browser mic permission or use the Wispr Flow dictation box above.');
+      if (targetMode === 'chatbot') {
+        setChatbotVoiceError('Could not start microphone. Type or dictate with Wispr Flow below.');
+      } else {
+        setError('Could not start the microphone. Allow browser mic permission or use the Wispr Flow dictation box above.');
+      }
       setListening(false);
     }
   }
 
   function stopListening() {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
     const active = recognitionRef.current;
     if (active) {
       // Call stop() while keeping onresult/onend intact so any interim spoken words finalize and parse cleanly.
@@ -2245,6 +2473,7 @@ export default function App() {
   }
 
   function handleReset() {
+    voiceResolveSeqRef.current += 1;
     stopAudioPlayback();
     cancelSimulationAnimation(true);
     geometryAbortRef.current?.abort();
@@ -2450,6 +2679,187 @@ export default function App() {
     setAttractionTripPreview(null);
   }
 
+  function handleToggleChatbotSpeakReplies() {
+    setChatbotSpeakReplies((prev) => {
+      const next = !prev;
+      if (!next) stopAudioPlayback();
+      return next;
+    });
+  }
+
+  function handleOpenChatbot() {
+    chatbotOpenRef.current = true;
+    setChatbotOpen(true);
+  }
+
+  function handleCloseChatbot() {
+    chatbotOpenRef.current = false;
+    setChatbotOpen(false);
+    onSpeechEndFollowUpRef.current = null;
+    if (voiceTargetRef.current === 'chatbot' && listening) {
+      stopListening();
+    }
+    setChatbotInterimText('');
+  }
+
+  function handleToggleChatbotVoiceLoop() {
+    setChatbotVoiceLoop((prev) => {
+      const next = !prev;
+      chatbotVoiceLoopRef.current = next;
+      if (next && !chatbotSpeakReplies) {
+        setChatbotSpeakReplies(true);
+      }
+      return next;
+    });
+  }
+
+  function handleChatbotMicClick() {
+    if (listening && voiceTargetRef.current === 'chatbot') {
+      stopListening();
+    } else {
+      startListening('chatbot');
+    }
+  }
+
+  async function openAndAskAssistant(rawText: string, fromVoice = false) {
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+    chatbotOpenRef.current = true;
+    setChatbotOpen(true);
+    setChatbotVoiceError('');
+    setConfirmText('');
+    setError('');
+    setPendingConfirm(null);
+    setSpeechConfirm(null);
+
+    const userMsg: AssistantChatMessage = {
+      id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      role: 'user',
+      text: trimmed,
+    };
+    const priorHistory = chatbotMessagesRef.current.slice(-8).map((m) => ({
+      role: m.role,
+      text: m.text,
+    }));
+    const nextHistory = [...chatbotMessagesRef.current, userMsg];
+    chatbotMessagesRef.current = nextHistory;
+    setChatbotMessages(nextHistory);
+    setChatbotLoading(true);
+
+    assistantAbortRef.current?.abort();
+    const controller = new AbortController();
+    assistantAbortRef.current = controller;
+
+    try {
+      const res = await askAssistant(
+        {
+          message: trimmed,
+          lang: languageRef.current,
+          history: priorHistory,
+          context: {
+            origin: originStateRef.current.text || undefined,
+            destination: destStateRef.current.text || undefined,
+            current_stop: recoveryModeRef.current ? (originStateRef.current.text || undefined) : undefined,
+          },
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      const assistantMsg: AssistantChatMessage = {
+        id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        text: res.reply,
+        ui_action: res.ui_action,
+        tools_used: res.tools_used,
+        source: res.source,
+      };
+      const updated = [...chatbotMessagesRef.current, assistantMsg];
+      chatbotMessagesRef.current = updated;
+      setChatbotMessages(updated);
+      const shouldSpeak = chatbotSpeakReplies && (voiceEnabledRef.current || fromVoice || chatbotVoiceLoopRef.current);
+      if (shouldSpeak) {
+        const shouldAutoContinue =
+          chatbotVoiceLoopRef.current && res.ui_action?.type === 'NONE';
+        speak(
+          res.reply.replace(/\*\*/g, ''),
+          languageRef.current,
+          true,
+          speechRateRef.current,
+          shouldAutoContinue
+            ? () => {
+                if (chatbotOpenRef.current && chatbotVoiceLoopRef.current) {
+                  startListening('chatbot');
+                }
+              }
+            : undefined,
+        );
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      const failMsg: AssistantChatMessage = {
+        id: `a-${Date.now()}-err`,
+        role: 'assistant',
+        text:
+          languageRef.current === 'hi-IN'
+            ? 'माफ़ कीजिए, अभी AI सह-पायलट से संपर्क नहीं हो पाया। कृपया नीचे दिए बॉक्स से रूट खोजें।'
+            : languageRef.current === 'kn-IN'
+              ? 'ಕ್ಷಮಿಸಿ, AI ಸಹಾಯಕರಿಗೆ ಸಂಪರ್ಕಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಫಾರ್ಮ್ ಬಳಸಿ ಮಾರ್ಗ ಹುಡುಕಿ.'
+              : 'Sorry, I could not reach the BMTC AI Co-Pilot right now. You can still search stops directly on the page.',
+        source: 'fallback',
+      };
+      const updated = [...chatbotMessagesRef.current, failMsg];
+      chatbotMessagesRef.current = updated;
+      setChatbotMessages(updated);
+    } finally {
+      if (assistantAbortRef.current === controller) {
+        assistantAbortRef.current = null;
+        setChatbotLoading(false);
+      }
+    }
+  }
+
+  function handleApplyAssistantUiAction(action: AssistantUiAction) {
+    const p = action.payload;
+    if (!p || action.type === 'NONE') return;
+    const isRec = action.type === 'APPLY_RECOVERY';
+    const nextOrig = (isRec ? p.current_stop || p.origin : p.origin) || '';
+    const nextDest = p.destination || '';
+    const nextOrigId = p.origin_stop_id ?? null;
+    const nextDestId = p.destination_stop_id ?? null;
+    const nextVia: ViaStopInput[] = isRec
+      ? []
+      : (p.via_stops || []).slice(0, 3).map((v) => ({
+          stop: v.stop,
+          stop_id: null,
+          stay_minutes: v.stay_minutes || 30,
+        }));
+    setRecoveryMode(isRec);
+    recoveryModeRef.current = isRec;
+    setOrigin(nextOrig);
+    setOriginStopId(nextOrigId);
+    originStateRef.current = { text: nextOrig, stopId: nextOrigId };
+    setDestination(nextDest);
+    setDestinationStopId(nextDestId);
+    destStateRef.current = { text: nextDest, stopId: nextDestId };
+    viaStopsRef.current = nextVia;
+    setViaStops(nextVia);
+    chatbotOpenRef.current = false;
+    setChatbotOpen(false);
+    if (isMobileViewport) {
+      setMobileTab(isRec ? 'recovery' : 'pass');
+    }
+    void findRoute(
+      nextOrig,
+      nextDest,
+      isRec,
+      nextOrigId,
+      nextDestId,
+      p.service_date || serviceDate,
+      p.departure_time || departureTime,
+      nextVia,
+    );
+  }
+
   function handleRunShortcut(sc: VoiceDemoShortcut) {
     if (sc.id === 'silk-rec') {
       if (!destination.trim()) {
@@ -2483,7 +2893,7 @@ export default function App() {
       const isRecoveryPhrase = /(missed my stop|missed the stop|wrong bus|wrong stop|ಮಿಸ್|ತಪ್ಪು ಬಸ್|ಸ್ಟಾಪ್ ಮಿಸ್|स्टॉप छूट|गलत बस)/i.test(
         trimmed,
       );
-      if (looksLikeRouteSentence(trimmed) || isStandaloneViaCommand(trimmed) || isRecoveryPhrase) {
+      if (looksLikeRouteSentence(trimmed) || isStandaloneViaCommand(trimmed) || isRecoveryPhrase || looksLikeComplexAssistantQuestion(trimmed)) {
         void handleTranscript(trimmed, 1, undefined, 'full', null, 'dictation');
       }
     }, 650);
@@ -2556,6 +2966,7 @@ export default function App() {
   }
 
   function handleRepeatSpeechRoute() {
+    voiceResolveSeqRef.current += 1;
     const src = speechConfirm?.source || 'mic';
     stopAudioPlayback();
     terminateActiveRecognition();
@@ -2751,7 +3162,7 @@ export default function App() {
       departureTimeDirtyRef.current = false;
       setDepartureTime(getBengaluruCurrentHHMM());
     },
-    listeningTarget: voiceTarget,
+    listeningTarget: voiceTarget === 'chatbot' ? ('full' as const) : voiceTarget,
     recoveryMode,
     onEnterRecovery: useMissedStopFlow,
     onExitRecovery: () => setRecoveryMode(false),
@@ -2770,7 +3181,7 @@ export default function App() {
     onStartJourney: startJourney,
     onAdvanceStop: advanceStop,
     voiceState,
-    listening,
+    listening: listening && voiceTarget !== 'chatbot',
     speaking,
     voiceEnabled,
     onToggleVoiceEnabled: () => {
@@ -3470,7 +3881,7 @@ export default function App() {
                   language={language}
                   onChangeLanguage={handleLanguageSwitch}
                   voiceState={voiceState}
-                  listening={listening}
+                  listening={listening && voiceTarget !== 'chatbot'}
                   speaking={speaking}
                   voiceEnabled={voiceEnabled}
                   onToggleVoiceEnabled={() => {
@@ -3687,6 +4098,28 @@ export default function App() {
         isOpen={Boolean(conductorContext)}
         context={conductorContext}
         onClose={() => setConductorContext(null)}
+      />
+
+      {/* GROUNDED GEMINI TIER-2 AI CO-PILOT */}
+      <GeminiChatbotDrawer
+        isOpen={chatbotOpen}
+        onOpen={handleOpenChatbot}
+        onClose={handleCloseChatbot}
+        language={language}
+        onChangeLanguage={handleLanguageSwitch}
+        messages={chatbotMessages}
+        isLoading={chatbotLoading}
+        speakReplies={chatbotSpeakReplies}
+        onToggleSpeakReplies={handleToggleChatbotSpeakReplies}
+        isListening={listening && voiceTarget === 'chatbot'}
+        interimTranscript={chatbotInterimText}
+        voiceError={chatbotVoiceError}
+        voiceLoop={chatbotVoiceLoop}
+        onToggleVoiceLoop={handleToggleChatbotVoiceLoop}
+        onMicClick={handleChatbotMicClick}
+        inputRef={chatbotInputRef}
+        onSendMessage={(txt) => void openAndAskAssistant(txt)}
+        onApplyUiAction={handleApplyAssistantUiAction}
       />
 
       {/* LIVE GTFS TRANSPARENCY MODAL */}

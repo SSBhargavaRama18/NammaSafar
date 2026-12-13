@@ -1,5 +1,7 @@
 import {
+  AssistantResponse,
   HealthResponse,
+  Language,
   NearbyAttractionsResponse,
   RouteGeometryResponse,
   RouteOption,
@@ -7,6 +9,7 @@ import {
   ViaStopInput,
 } from '../types/transit';
 import {
+  getPreferredNeuralVoice,
   ParsedRouteApiOutcome,
   parseRouteApiPayload,
   ROUTE_LOAD_FALLBACK_ERROR,
@@ -116,6 +119,48 @@ export async function fetchPlanMulti(params: PlanMultiParams): Promise<ParsedRou
   return parseRouteApiPayload(response.status, response.ok, bodyText);
 }
 
+export async function synthesizeIndianTtsBlob(
+  text: string,
+  lang: Language,
+  signal?: AbortSignal,
+  voice?: string,
+): Promise<Blob> {
+  const chosenVoice = voice || getPreferredNeuralVoice(lang).voice;
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let res: Response;
+    try {
+      res = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, lang, voice: chosenVoice }),
+        signal,
+      });
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') throw err;
+      lastError = new Error('Neural TTS network request failed');
+      continue;
+    }
+    if (res.ok) {
+      return res.blob();
+    }
+    let detailMsg = 'Neural TTS unavailable';
+    try {
+      const payload = (await res.json()) as { detail?: { message?: string } | string };
+      if (typeof payload?.detail === 'string' && payload.detail.trim()) {
+        detailMsg = payload.detail;
+      } else if (payload?.detail && typeof payload.detail === 'object' && payload.detail.message) {
+        detailMsg = payload.detail.message;
+      }
+    } catch {
+      // Ignore parse failure on error body.
+    }
+    lastError = new Error(detailMsg);
+    if (res.status >= 400 && res.status < 500) break;
+  }
+  throw lastError || new Error('Neural TTS unavailable');
+}
+
 export async function synthesizeKannadaTtsBlob(
   text: string,
   signal?: AbortSignal,
@@ -212,4 +257,25 @@ export async function fetchNearbyAttractions(
     throw new Error(`Nearby attractions request failed (${res.status})`);
   }
   return (await res.json()) as NearbyAttractionsResponse;
+}
+
+export async function askAssistant(
+  payload: {
+    message: string;
+    lang: Language;
+    history: Array<{ role: 'user' | 'assistant'; text: string }>;
+    context?: { origin?: string; destination?: string; current_stop?: string };
+  },
+  signal?: AbortSignal,
+): Promise<AssistantResponse> {
+  const res = await fetch('/api/assistant', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error('Could not reach NammaSafar AI Co-Pilot.');
+  }
+  return (await res.json()) as AssistantResponse;
 }

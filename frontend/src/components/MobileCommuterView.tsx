@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ActiveShareSession,
   AttractionItem,
   DEMO_VOICE_SHORTCUTS,
   getLanguageConfig,
@@ -40,6 +41,7 @@ import {
   NearbyAlternative,
   RouteGeometryResponse,
   RouteOption,
+  ShareDurationMinutes,
   SimulationSnapshot,
   StopCandidate,
   TrackingMode,
@@ -51,6 +53,7 @@ import {
 import { ConductorTicketContext } from './ConductorTicketModal';
 import { AttractionTripPreview, ExploreNearbyPanel } from './ExploreNearbyPanel';
 import { GeometryLoadStatus, RouteMapPreview } from './RouteJourneyMap';
+import { ShareJourneyControl } from './ShareJourneyControl';
 import {
   formatApproximateWalk,
   formatDisplayTime,
@@ -196,6 +199,12 @@ interface MobileCommuterViewProps {
   onPreviewAddAttraction?: (attraction: AttractionItem) => void;
   onConfirmAddAttraction?: () => void;
   onCancelAddAttraction?: () => void;
+  activeShare?: ActiveShareSession | null;
+  shareBusy?: boolean;
+  shareError?: string;
+  onStartShare?: (durationMinutes: ShareDurationMinutes) => Promise<ActiveShareSession | null>;
+  onStopShare?: () => void;
+  buildShareHref?: (session: ActiveShareSession) => string;
 }
 
 function getMobileRouteDirectionText(route: RouteOption): string {
@@ -337,6 +346,12 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
   onConfirmSpeechRoute,
   onRepeatSpeechRoute,
   onFlushSentenceField,
+  activeShare = null,
+  shareBusy = false,
+  shareError = '',
+  onStartShare,
+  onStopShare,
+  buildShareHref,
 }) => {
   const strings = getLanguageConfig(language);
   const activeRoute = routes[selectedRoute] || routes[0];
@@ -1480,6 +1495,21 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                     </div>
                   );
                 })()}
+
+                {/* WhatsApp Live Journey Sharing (Mobile Action Bar) */}
+                {onStartShare && onStopShare && buildShareHref && (
+                  <div className="tactile-card" style={{ padding: 11 }}>
+                    <ShareJourneyControl
+                      compact
+                      activeShare={activeShare}
+                      shareBusy={shareBusy}
+                      shareError={shareError}
+                      onStartShare={onStartShare}
+                      onStopShare={onStopShare}
+                      buildShareHref={buildShareHref}
+                    />
+                  </div>
+                )}
 
                 {/* Always-reachable walkthrough actions directly above the map preview and stop spine */}
                 <div className="tactile-card" style={{ padding: 13 }}>

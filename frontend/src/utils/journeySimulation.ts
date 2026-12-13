@@ -590,6 +590,7 @@ export const GPS_STAGE1_STOPS = 2;
 export const GPS_STAGE1_DISTANCE_M = 600;
 export const GPS_STAGE2_STOPS = 1;
 export const GPS_STAGE2_DISTANCE_M = 250;
+export const GPS_DESTINATION_APPROACH_M = 200;
 export const GPS_OVERSHOOT_M = 200;
 export const GPS_OFF_ROUTE_M = 350;
 
@@ -600,6 +601,7 @@ export type GpsSnapResult = {
   nextStop: TimelineStop | null;
   stopsRemainingToTarget: number;
   distanceToTargetStopM: number;
+  distanceToDestinationM: number;
   targetStop: TimelineStop | null;
   nearestStopIndex: number;
   nearestStopDistanceM: number;
@@ -678,6 +680,7 @@ export function snapGpsToTimeline(
       nextStop: null,
       stopsRemainingToTarget: 0,
       distanceToTargetStopM: 0,
+      distanceToDestinationM: 0,
       targetStop: null,
       nearestStopIndex: 0,
       nearestStopDistanceM: 0,
@@ -771,10 +774,13 @@ export function snapGpsToTimeline(
     ) || timeline.stops[timeline.stops.length - 1];
 
   const targetArcM = targetStop.globalArcDistanceM ?? targetStop.distanceAlongLegM;
+  const finalDestStop = timeline.stops[timeline.stops.length - 1];
+  const destArcM = finalDestStop.globalArcDistanceM ?? finalDestStop.distanceAlongLegM;
   const nextStop =
     currentStopIndex + 1 < timeline.stops.length ? timeline.stops[currentStopIndex + 1] : null;
   const stopsRemainingToTarget = Math.max(0, targetStop.globalIndex - currentStopIndex);
   const distanceToTargetStopM = Math.max(0, Math.round(targetArcM - snappedArcDistanceM));
+  const distanceToDestinationM = Math.max(0, Math.round(destArcM - snappedArcDistanceM));
 
   return {
     snappedArcDistanceM,
@@ -783,6 +789,7 @@ export function snapGpsToTimeline(
     nextStop,
     stopsRemainingToTarget,
     distanceToTargetStopM,
+    distanceToDestinationM,
     targetStop,
     nearestStopIndex,
     nearestStopDistanceM: Math.round(nearestStopDistanceM),
@@ -800,6 +807,7 @@ export type GpsFixInput = {
 export type GpsProgressEvent =
   | { type: 'stage1'; stop: TimelineStop; stopsRemaining: number; distanceM: number }
   | { type: 'stage2'; stop: TimelineStop; stopsRemaining: number; distanceM: number }
+  | { type: 'approach_200m'; stop: TimelineStop; distanceM: number }
   | { type: 'arrived'; stop: TimelineStop }
   | { type: 'overshoot'; stop: TimelineStop; overshootMeters: number; suggestedRecoveryStop: TimelineStop }
   | { type: 'off_route'; perpendicularDistanceM: number; suggestedRecoveryStop: TimelineStop };
@@ -813,6 +821,7 @@ export type GpsTrackerState = {
   stage2FiredIndices: number[];
   overshootFiredIndices: number[];
   offRouteFired: boolean;
+  approached200m: boolean;
   arrived: boolean;
 };
 
@@ -826,6 +835,7 @@ export function createInitialGpsTrackerState(): GpsTrackerState {
     stage2FiredIndices: [],
     overshootFiredIndices: [],
     offRouteFired: false,
+    approached200m: false,
     arrived: false,
   };
 }
@@ -890,6 +900,7 @@ export function evaluateGpsProgress(
   const nextStage2 = [...prevState.stage2FiredIndices];
   const nextOvershoot = [...prevState.overshootFiredIndices];
   let nextOffRoute = prevState.offRouteFired;
+  let nextApproached200m = prevState.approached200m;
 
   const nearestStop = timeline.stops[snap.nearestStopIndex] || timeline.stops[nextConfirmed] || timeline.stops[0];
 
@@ -975,6 +986,16 @@ export function evaluateGpsProgress(
     }
   }
 
+  // Dedicated 200m Destination Approach geofence alert (fires once per trip automatically).
+  if (!nextArrived && !nextApproached200m && snap.distanceToDestinationM <= GPS_DESTINATION_APPROACH_M) {
+    nextApproached200m = true;
+    events.push({
+      type: 'approach_200m',
+      stop: timeline.stops[lastIdx],
+      distanceM: snap.distanceToDestinationM,
+    });
+  }
+
   return {
     accepted: true,
     state: {
@@ -986,6 +1007,7 @@ export function evaluateGpsProgress(
       stage2FiredIndices: nextStage2,
       overshootFiredIndices: nextOvershoot,
       offRouteFired: nextOffRoute,
+      approached200m: nextApproached200m,
       arrived: nextArrived,
     },
     snap,

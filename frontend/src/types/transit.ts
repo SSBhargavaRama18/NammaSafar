@@ -678,3 +678,39 @@ export type AssistantResponse = {
   tools_used: string[];
   source: 'gemini' | 'fallback';
 };
+
+export type ShareDurationMinutes = 15 | 30 | 60 | 120;
+
+export type SharedJourneyCreateResponse = {
+  token: string;
+  created_at_utc: string;
+  expires_at_utc: string;
+  duration_minutes: ShareDurationMinutes;
+};
+
+export type SharedJourneyPublicState = {
+  expired: boolean;
+  token: string;
+  created_at_utc?: string;
+  expires_at_utc?: string;
+  remaining_seconds?: number;
+  duration_minutes?: ShareDurationMinutes;
+  origin_name?: string;
+  destination_name?: string;
+  via_stops?: ViaStopoverSummary[];
+  route_summary?: RouteOption;
+  geometry?: RouteGeometryResponse | null;
+  latest_lat?: number | null;
+  latest_lng?: number | null;
+  arc_distance_m?: number | null;
+  current_stop_name?: string | null;
+  stops_remaining?: number | null;
+  status?: string;
+};
+
+export type ActiveShareSession = {
+  token: string;
+  expiresAtUtc: string;
+  durationMinutes: ShareDurationMinutes;
+  shareUrl: string;
+};

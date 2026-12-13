@@ -20,17 +20,21 @@ import {
 } from 'lucide-react';
 import { AcousticCommandDeck } from './components/AcousticCommandDeck';
 import { ConductorTicketContext, ConductorTicketModal } from './components/ConductorTicketModal';
+import { DestinationApproachModal } from './components/DestinationApproachModal';
 import { AttractionTripPreview } from './components/ExploreNearbyPanel';
 import { GeminiChatbotDrawer } from './components/GeminiChatbotDrawer';
 import { JourneySchematicCard } from './components/JourneySchematicCard';
 import { MobileCommuterView, MobileTab } from './components/MobileCommuterView';
 import { ExpandedRouteMapModal, GeometryLoadStatus } from './components/RouteJourneyMap';
+import { SharedJourneyViewer } from './components/SharedJourneyViewer';
 import {
   analyzeHindiConfusableSpeech,
   buildConductorKannadaSpeech,
   buildGpsStopAlertSpeech,
   buildRouteChoiceSpeech,
   buildRouteSummarySpeech,
+  buildWeightedWordBoundaries,
+  buildWhatsAppShareUrl,
   cleanKannadaStopForSpeech,
   extractPlacesFromTranscript,
   extractRecoveryStopPhrase,
@@ -39,8 +43,11 @@ import {
   findBrowserVoice,
   formatBusNumberForKannadaSpeech,
   formatDateForKannadaSpeech,
+  formatShareDurationLabel,
   getPreferredNeuralVoice,
   getSpeechConstructor,
+  getWordIndexForCharOffset,
+  getWordIndexForProgress,
   isStandaloneViaCommand,
   looksLikeComplexAssistantQuestion,
   looksLikeRouteSentence,
@@ -50,14 +57,17 @@ import {
 } from './services/speechEngine';
 import {
   askAssistant,
+  createSharedJourneyApi,
   fetchHealth,
   fetchPlanMulti,
   fetchPlanOrRecover,
   fetchRouteGeometry,
   searchStopsApi,
   synthesizeIndianTtsBlob,
+  updateSharedJourneyApi,
 } from './services/transitApi';
 import {
+  ActiveShareSession,
   AssistantChatMessage,
   AssistantUiAction,
   AttractionItem,
@@ -71,6 +81,7 @@ import {
   PlanResponse,
   RouteGeometryResponse,
   RouteOption,
+  ShareDurationMinutes,
   SimulationSnapshot,
   SpeechRecognitionLike,
   SpeechRecognitionResultLike,
@@ -91,6 +102,7 @@ import {
   buildRouteTimeline,
   createInitialGpsTrackerState,
   evaluateGpsProgress,
+  getMarkerStateAtSnapshot,
   GpsTrackerState,
   isStepWalkingTransition,
   RouteTimeline,
@@ -103,6 +115,8 @@ export {
   buildGpsStopAlertSpeech,
   buildRouteChoiceSpeech,
   buildRouteSummarySpeech,
+  buildWeightedWordBoundaries,
+  buildWhatsAppShareUrl,
   cleanKannadaStopForSpeech,
   extractPlacesFromTranscript,
   extractRecoveryStopPhrase,
@@ -110,7 +124,10 @@ export {
   findBrowserVoice,
   formatBusNumberForKannadaSpeech,
   formatDateForKannadaSpeech,
+  formatShareDurationLabel,
   getPreferredNeuralVoice,
+  getWordIndexForCharOffset,
+  getWordIndexForProgress,
   looksLikeComplexAssistantQuestion,
   looksLikeRouteSentence,
   normalizeSpokenPlaceName,
@@ -119,6 +136,11 @@ export {
 };
 
 export default function App() {
+  const [sharedToken, setSharedToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = new URLSearchParams(window.location.search).get('share');
+    return raw && raw.trim() ? raw.trim() : null;
+  });
   const [language, setLanguage] = useState<Language>('en-IN');
   const [mobileTab, setMobileTab] = useState<MobileTab>('pass');
   const [showGtfsModal, setShowGtfsModal] = useState<boolean>(false);
@@ -164,6 +186,18 @@ export default function App() {
   const gpsArcDistanceRef = useRef<number | null>(null);
   const gpsTimelineRef = useRef<RouteTimeline | null>(null);
   const [userLocation, setUserLocation] = useState<UserLocationPoint | null>(null);
+  const alerted200mRef = useRef(false);
+  const [approachAlertModal, setApproachAlertModal] = useState<{
+    stopName: string;
+    stopNameKn?: string | null;
+    routeShortName?: string;
+    distanceM?: number;
+  } | null>(null);
+  const [activeShare, setActiveShare] = useState<ActiveShareSession | null>(null);
+  const activeShareRef = useRef<ActiveShareSession | null>(null);
+  const lastSharePushMsRef = useRef(0);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState('');
 
   // Shared plan, stop details, recovery, and walkthrough state
   const [routes, setRoutes] = useState<RouteOption[]>([]);
@@ -205,7 +239,7 @@ export default function App() {
   const recoveryModeRef = useRef(false);
   const [speaking, setSpeaking] = useState(false);
   const [speechRate, setSpeechRate] = useState(0.94);
-  const [speechProgressIndex, setSpeechProgressIndex] = useState(0);
+  const [speechProgressIndex, setSpeechProgressIndex] = useState(-1);
   const [lastSpokenText, setLastSpokenText] = useState('');
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -279,6 +313,8 @@ export default function App() {
   const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsSeqRef = useRef(0);
   const speechTimerRef = useRef<number | null>(null);
+  const speechRafRef = useRef<number | null>(null);
+  const speechBoundaryFallbackTimerRef = useRef<number | null>(null);
   const silenceTimerRef = useRef<number | null>(null);
   const voiceResolveSeqRef = useRef(0);
 
@@ -321,6 +357,10 @@ export default function App() {
   useEffect(() => {
     trackingModeRef.current = trackingMode;
   }, [trackingMode]);
+
+  useEffect(() => {
+    activeShareRef.current = activeShare;
+  }, [activeShare]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
@@ -443,6 +483,8 @@ export default function App() {
       activeJourneyRef.current = false;
       journeyCompletedRef.current = false;
       stopIndexRef.current = 0;
+      alerted200mRef.current = false;
+      setApproachAlertModal(null);
       setActiveJourney(false);
       setJourneyCompleted(false);
       setStopIndex(0);
@@ -475,22 +517,40 @@ export default function App() {
       window.clearInterval(speechTimerRef.current);
       speechTimerRef.current = null;
     }
+    if (speechRafRef.current !== null) {
+      window.cancelAnimationFrame(speechRafRef.current);
+      speechRafRef.current = null;
+    }
+    if (speechBoundaryFallbackTimerRef.current !== null) {
+      window.clearTimeout(speechBoundaryFallbackTimerRef.current);
+      speechBoundaryFallbackTimerRef.current = null;
+    }
   }
 
-  function startKaraokeProgress(text: string, rate: number) {
+  function startWeightedFallbackProgress(text: string, rate: number, seq: number) {
     clearSpeechProgressTimer();
-    const words = text.trim().split(/\s+/).filter(Boolean);
+    const boundaries = buildWeightedWordBoundaries(text);
+    if (boundaries.length === 0) {
+      setSpeechProgressIndex(-1);
+      return;
+    }
     setSpeechProgressIndex(0);
-    if (words.length <= 1) return;
-    const msPerWord = Math.max(180, Math.round(320 / Math.max(0.6, rate)));
-    let step = 0;
+    if (boundaries.length <= 1) return;
+    const totalChars = boundaries[boundaries.length - 1]?.charEnd ?? text.length;
+    const estimatedTotalMs = Math.max(900, Math.round((totalChars * 68) / Math.max(0.65, rate)));
+    const startMs = performance.now();
     speechTimerRef.current = window.setInterval(() => {
-      step += 1;
-      setSpeechProgressIndex(Math.min(step, words.length - 1));
-      if (step >= words.length) {
+      if (seq !== ttsSeqRef.current) {
+        clearSpeechProgressTimer();
+        return;
+      }
+      const elapsed = performance.now() - startMs;
+      const progress = Math.max(0, Math.min(0.999, elapsed / estimatedTotalMs));
+      setSpeechProgressIndex(getWordIndexForProgress(boundaries, progress));
+      if (progress >= 0.999) {
         clearSpeechProgressTimer();
       }
-    }, msPerWord);
+    }, 55);
   }
 
   function stopAudioPlayback() {
@@ -505,6 +565,7 @@ export default function App() {
     if (activeAudioRef.current) {
       const prevAudio = activeAudioRef.current;
       prevAudio.onplaying = null;
+      prevAudio.onpause = null;
       prevAudio.ontimeupdate = null;
       prevAudio.onended = null;
       prevAudio.onerror = null;
@@ -514,7 +575,7 @@ export default function App() {
     activeAudioUrlRef.current = null;
     setSpeaking(false);
     setActiveSpokenAttractionId(null);
-    setSpeechProgressIndex(0);
+    setSpeechProgressIndex(-1);
   }
 
   function speakViaBrowserSynthesis(
@@ -533,6 +594,7 @@ export default function App() {
 
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       setSpeaking(false);
+      setSpeechProgressIndex(-1);
       if (targetLanguage === 'kn-IN') {
         setVoiceBackendNote(
           'ಈಗ ಕನ್ನಡ ಧ್ವನಿ ಸೇವೆ ಲಭ್ಯವಿಲ್ಲ (ಆಫ್‌ಲೈನ್ ಅಥವಾ ಸರ್ವರ್ ದೋಷ). ದಯವಿಟ್ಟು “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ.',
@@ -544,6 +606,7 @@ export default function App() {
     const voice = findBrowserVoice(voices, targetLanguage);
     if (targetLanguage === 'kn-IN' && !voice) {
       setSpeaking(false);
+      setSpeechProgressIndex(-1);
       setVoiceBackendNote(
         'ಈಗ ಕನ್ನಡ ಧ್ವನಿ ಸೇವೆ ಲಭ್ಯವಿಲ್ಲ (ಆಫ್‌ಲೈನ್ ಅಥವಾ ಸರ್ವರ್ ದೋಷ). ದಯವಿಟ್ಟು “ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ” ಒತ್ತಿರಿ ಅಥವಾ Windows ನಲ್ಲಿ Kannada ಧ್ವನಿ ಸೇರಿಸಿ.',
       );
@@ -551,16 +614,36 @@ export default function App() {
     }
 
     try {
+      window.speechSynthesis.cancel();
+      const boundaries = buildWeightedWordBoundaries(text);
+      let gotBoundary = false;
       setSpeaking(true);
-      startKaraokeProgress(text, rateOverride);
+      setSpeechProgressIndex(-1);
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = voice?.lang || targetLanguage;
       utterance.rate = rateOverride;
       if (voice) utterance.voice = voice;
+      utterance.onstart = () => {
+        if (seq !== ttsSeqRef.current) return;
+        setSpeechProgressIndex(boundaries.length > 0 ? 0 : -1);
+        speechBoundaryFallbackTimerRef.current = window.setTimeout(() => {
+          if (seq !== ttsSeqRef.current || gotBoundary) return;
+          startWeightedFallbackProgress(text, rateOverride, seq);
+        }, 350);
+      };
+      utterance.onboundary = (event: SpeechSynthesisEvent) => {
+        if (seq !== ttsSeqRef.current) return;
+        if (event.name === 'word' || typeof event.charIndex === 'number') {
+          gotBoundary = true;
+          clearSpeechProgressTimer();
+          setSpeechProgressIndex(getWordIndexForCharOffset(boundaries, event.charIndex));
+        }
+      };
       utterance.onend = () => {
         if (seq !== ttsSeqRef.current) return;
         clearSpeechProgressTimer();
         setSpeaking(false);
+        setSpeechProgressIndex(-1);
         const followUp = onSpeechEndFollowUpRef.current;
         onSpeechEndFollowUpRef.current = null;
         followUp?.();
@@ -569,11 +652,13 @@ export default function App() {
         if (seq !== ttsSeqRef.current) return;
         clearSpeechProgressTimer();
         setSpeaking(false);
+        setSpeechProgressIndex(-1);
       };
       window.speechSynthesis.speak(utterance);
     } catch {
       clearSpeechProgressTimer();
       setSpeaking(false);
+      setSpeechProgressIndex(-1);
     }
   }
 
@@ -586,31 +671,61 @@ export default function App() {
     isAutoGreeting: boolean,
   ) {
     if (seq !== ttsSeqRef.current) return;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
     const playbackRate = rateOverride < 0.9 ? 0.9 : 1.0;
-    const words = text.trim().split(/\s+/).filter(Boolean);
+    const boundaries = buildWeightedWordBoundaries(text);
     const audio = new Audio(url);
     activeAudioUrlRef.current = url;
     activeAudioRef.current = audio;
     audio.preservesPitch = true;
     audio.playbackRate = playbackRate;
+
+    const syncAudioWordHighlight = () => {
+      if (seq !== ttsSeqRef.current || activeAudioRef.current !== audio || audio.paused || audio.ended) {
+        speechRafRef.current = null;
+        return;
+      }
+      if (boundaries.length > 0) {
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          const progress = Math.max(0, Math.min(0.9999, audio.currentTime / audio.duration));
+          setSpeechProgressIndex(getWordIndexForProgress(boundaries, progress));
+        } else {
+          setSpeechProgressIndex(0);
+        }
+      }
+      speechRafRef.current = window.requestAnimationFrame(syncAudioWordHighlight);
+    };
+
     audio.onplaying = () => {
       if (seq !== ttsSeqRef.current) return;
+      clearSpeechProgressTimer();
       setSpeaking(true);
-      startKaraokeProgress(text, playbackRate);
+      if (boundaries.length > 0) {
+        setSpeechProgressIndex(0);
+        speechRafRef.current = window.requestAnimationFrame(syncAudioWordHighlight);
+      }
     };
     audio.ontimeupdate = () => {
-      if (seq !== ttsSeqRef.current || words.length <= 1) return;
+      if (seq !== ttsSeqRef.current || boundaries.length === 0 || audio.paused || audio.ended) return;
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        clearSpeechProgressTimer();
-        const ratio = Math.max(0, Math.min(0.999, audio.currentTime / audio.duration));
-        setSpeechProgressIndex(Math.min(words.length - 1, Math.floor(ratio * words.length)));
+        const progress = Math.max(0, Math.min(0.9999, audio.currentTime / audio.duration));
+        setSpeechProgressIndex(getWordIndexForProgress(boundaries, progress));
+      }
+    };
+    audio.onpause = () => {
+      if (seq !== ttsSeqRef.current) return;
+      clearSpeechProgressTimer();
+      if (!audio.ended) {
+        setSpeechProgressIndex(-1);
       }
     };
     audio.onended = () => {
       if (seq !== ttsSeqRef.current) return;
       clearSpeechProgressTimer();
       setSpeaking(false);
-      setSpeechProgressIndex(0);
+      setSpeechProgressIndex(-1);
       activeAudioRef.current = null;
       const followUp = onSpeechEndFollowUpRef.current;
       onSpeechEndFollowUpRef.current = null;
@@ -619,12 +734,14 @@ export default function App() {
     audio.onerror = () => {
       if (seq !== ttsSeqRef.current) return;
       clearSpeechProgressTimer();
+      setSpeechProgressIndex(-1);
       activeAudioRef.current = null;
       speakViaBrowserSynthesis(text, targetLanguage, rateOverride, seq);
     };
     void audio.play().catch((playErr: unknown) => {
       if (seq !== ttsSeqRef.current) return;
       clearSpeechProgressTimer();
+      setSpeechProgressIndex(-1);
       activeAudioRef.current = null;
       const errName = (playErr as { name?: string })?.name || '';
       if (errName === 'NotAllowedError') {
@@ -653,13 +770,13 @@ export default function App() {
     const cachedUrl = ttsAudioCacheRef.current.get(cacheKey);
     if (cachedUrl) {
       setSpeaking(true);
-      startKaraokeProgress(text, rateOverride);
+      setSpeechProgressIndex(-1);
       playNeuralAudioUrl(text, cachedUrl, targetLanguage, rateOverride, seq, isAutoGreeting);
       return;
     }
 
     setSpeaking(true);
-    startKaraokeProgress(text, rateOverride);
+    setSpeechProgressIndex(-1);
     const controller = new AbortController();
     ttsAbortRef.current = controller;
 
@@ -682,6 +799,7 @@ export default function App() {
       .catch((err) => {
         if (seq !== ttsSeqRef.current || (err as { name?: string })?.name === 'AbortError') return;
         clearSpeechProgressTimer();
+        setSpeechProgressIndex(-1);
         speakViaBrowserSynthesis(text, targetLanguage, rateOverride, seq);
       });
   }
@@ -2054,6 +2172,135 @@ export default function App() {
     }
   }
 
+  function fireDestinationApproachAlert(
+    stopName: string,
+    stopNameKn?: string | null,
+    distanceM?: number,
+  ) {
+    if (alerted200mRef.current) return;
+    alerted200mRef.current = true;
+    triggerVibration([500, 200, 500, 200, 800]);
+    const route = activeRouteRef.current;
+    const busLabel = route?.segments?.[0]?.route_short_name || route?.segments?.[0]?.line_name || route?.label || 'BMTC';
+    setApproachAlertModal({
+      stopName,
+      stopNameKn,
+      routeShortName: busLabel,
+      distanceM,
+    });
+    const lang = languageRef.current;
+    const vEnabled = voiceEnabledRef.current;
+    const msg = buildGpsStopAlertSpeech('approach_200m', stopName, stopNameKn, lang);
+    speak(msg, lang, vEnabled, speechRateRef.current);
+  }
+
+  function buildShareHref(session: ActiveShareSession): string {
+    if (typeof window === 'undefined') return `/?share=${encodeURIComponent(session.token)}`;
+    return `${window.location.origin}/?share=${encodeURIComponent(session.token)}`;
+  }
+
+  function pushLiveShareUpdate(
+    lat: number | null | undefined,
+    lng: number | null | undefined,
+    arcDistanceM: number | null | undefined,
+    currentStopName: string,
+    stopsRemaining: number,
+    statusLabel: string,
+    force = false,
+  ) {
+    const session = activeShareRef.current;
+    if (!session) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastSharePushMsRef.current < 8000) return;
+    lastSharePushMsRef.current = nowMs;
+    void updateSharedJourneyApi(session.token, {
+      lat: lat ?? null,
+      lng: lng ?? null,
+      arc_distance_m: arcDistanceM ?? null,
+      current_stop_name: currentStopName,
+      stops_remaining: Math.max(0, stopsRemaining),
+      status: statusLabel,
+    })
+      .then((res) => {
+        if (res?.expired) {
+          setActiveShare(null);
+          activeShareRef.current = null;
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('expired')) {
+          setActiveShare(null);
+          activeShareRef.current = null;
+        }
+      });
+  }
+
+  async function handleStartShare(durationMinutes: ShareDurationMinutes): Promise<ActiveShareSession | null> {
+    const route = activeRouteRef.current;
+    if (!route) return null;
+    setShareBusy(true);
+    setShareError('');
+    try {
+      const originName = route.stops[0] || originStateRef.current.text || 'Origin';
+      const destName = route.stops[route.stops.length - 1] || destStateRef.current.text || 'Destination';
+      const viaSummary = viaStopsRef.current
+        .filter((v) => v.stop.trim())
+        .map((v) => ({ stop_name: v.stop.trim(), stay_minutes: v.stay_minutes }));
+      const snap = getSimulationSnapshot();
+      const tl = gpsTimelineRef.current;
+      const currentCoord = tl ? getMarkerStateAtSnapshot(tl, snap) : null;
+
+      const created = await createSharedJourneyApi({
+        origin_name: originName,
+        destination_name: destName,
+        via_stops: viaSummary,
+        route_summary: route,
+        geometry: routeGeometry ?? null,
+        duration_minutes: durationMinutes,
+      });
+
+      const shareUrl =
+        typeof window === 'undefined'
+          ? `/?share=${encodeURIComponent(created.token)}`
+          : `${window.location.origin}/?share=${encodeURIComponent(created.token)}`;
+      const session: ActiveShareSession = {
+        token: created.token,
+        expiresAtUtc: created.expires_at_utc,
+        durationMinutes: created.duration_minutes,
+        shareUrl,
+      };
+      setActiveShare(session);
+      activeShareRef.current = session;
+      lastSharePushMsRef.current = Date.now();
+      const initialLat = userLocation?.lat ?? currentCoord?.lat ?? null;
+      const initialLng = userLocation?.lng ?? currentCoord?.lon ?? null;
+      if (initialLat != null && initialLng != null) {
+        pushLiveShareUpdate(
+          initialLat,
+          initialLng,
+          gpsArcDistanceRef.current ?? (tl?.stops[snap.stopIndex]?.globalArcDistanceM ?? 0),
+          route.stops[snap.stopIndex] || originName,
+          Math.max(0, route.stops.length - 1 - snap.stopIndex),
+          snap.trackingMode === 'gps' ? 'live_gps' : snap.activeJourney ? 'simulated' : 'shared',
+          true,
+        );
+      }
+      return session;
+    } catch (err) {
+      setShareError(getErrorMessage(err));
+      return null;
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  function handleStopShare() {
+    setActiveShare(null);
+    activeShareRef.current = null;
+    setShareError('');
+  }
+
   function handleTriggerOvershootRecovery(stopName: string) {
     stopGpsWatch(true);
     setMapExpanded(false);
@@ -2073,6 +2320,8 @@ export default function App() {
 
     setGpsError('');
     setGpsAlert(null);
+    alerted200mRef.current = false;
+    setApproachAlertModal(null);
 
     if (typeof window !== 'undefined' && !window.isSecureContext) {
       setGpsError('Live GPS requires HTTPS or localhost. Switch to Simulated mode for insecure HTTP URLs.');
@@ -2133,16 +2382,32 @@ export default function App() {
           `Live GPS ±${acc ?? '?'}m · ${res.snap.distanceToTargetStopM}m to ${res.snap.targetStop?.stopName || 'destination'}`,
         );
 
-        if (res.state.confirmedStopIndex !== stopIndexRef.current) {
+        const stopChanged = res.state.confirmedStopIndex !== stopIndexRef.current;
+        if (stopChanged) {
           stopIndexRef.current = res.state.confirmedStopIndex;
           setStopIndex(res.state.confirmedStopIndex);
         }
         emitSimulationSnapshot();
 
+        const currentStopObj = tl.stops[res.state.confirmedStopIndex] ?? tl.stops[0];
+        const stopsRemainingTotal = Math.max(0, tl.stops.length - 1 - res.state.confirmedStopIndex);
+        const arrivedEvent = res.events.some((ev) => ev.type === 'arrived');
+        pushLiveShareUpdate(
+          pos.coords.latitude,
+          pos.coords.longitude,
+          res.state.arcDistanceM,
+          currentStopObj?.stopName || '',
+          stopsRemainingTotal,
+          arrivedEvent ? 'arrived' : 'live_gps',
+          stopChanged || arrivedEvent,
+        );
+
         const lang = languageRef.current;
         const vEnabled = voiceEnabledRef.current;
         for (const ev of res.events) {
-          if (ev.type === 'stage1') {
+          if (ev.type === 'approach_200m') {
+            fireDestinationApproachAlert(ev.stop.stopName, ev.stop.stopNameKn, ev.distanceM);
+          } else if (ev.type === 'stage1') {
             triggerVibration([200, 100, 200]);
             const msg = buildGpsStopAlertSpeech(
               'stage1',
@@ -2280,6 +2545,8 @@ export default function App() {
     }
     if (!activeRoute || activeRoute.stops.length < 2) return;
     cancelSimulationAnimation(false);
+    alerted200mRef.current = false;
+    setApproachAlertModal(null);
     activeJourneyRef.current = true;
     journeyCompletedRef.current = false;
     stopIndexRef.current = 0;
@@ -2288,6 +2555,18 @@ export default function App() {
     setStopIndex(0);
     setStatus('Simulated journey in progress');
     emitSimulationSnapshot();
+    const firstTl = gpsTimelineRef.current;
+    const firstSnap = getSimulationSnapshot();
+    const firstCoord = firstTl ? getMarkerStateAtSnapshot(firstTl, firstSnap) : null;
+    pushLiveShareUpdate(
+      firstCoord?.lat ?? null,
+      firstCoord?.lon ?? null,
+      0,
+      activeRoute.stops[0] || origin,
+      Math.max(0, activeRoute.stops.length - 1),
+      'simulated',
+      true,
+    );
     const firstLeg = activeRoute.segments[0];
     const bus = firstLeg?.route_short_name || firstLeg?.line_name || '';
     const startName = activeRoute.stops[0] || origin;
@@ -2309,6 +2588,32 @@ export default function App() {
     const vEnabled = voiceEnabledRef.current;
     const lastIdx = route.stops.length - 1;
     const destName = route.stops[lastIdx] || destStateRef.current.text;
+    const tl = gpsTimelineRef.current;
+    const arcAtStop = tl ? (tl.stops[nextIdx]?.globalArcDistanceM ?? 0) : 0;
+    const coordAtStop = tl
+      ? getMarkerStateAtSnapshot(tl, {
+          activeJourney: nextIdx < lastIdx,
+          journeyCompleted: nextIdx >= lastIdx,
+          stopIndex: nextIdx,
+          fromStopIndex: nextIdx,
+          toStopIndex: nextIdx,
+          progress: 0,
+          isAnimating: false,
+          isWalking: false,
+          trackingMode: 'simulated',
+          gpsArcDistanceM: null,
+        })
+      : null;
+    pushLiveShareUpdate(
+      coordAtStop?.lat ?? null,
+      coordAtStop?.lon ?? null,
+      arcAtStop,
+      route.stops[nextIdx] || destName,
+      Math.max(0, lastIdx - nextIdx),
+      nextIdx >= lastIdx ? 'arrived' : 'simulated',
+      true,
+    );
+
     if (nextIdx >= lastIdx) {
       activeJourneyRef.current = false;
       journeyCompletedRef.current = true;
@@ -2324,6 +2629,15 @@ export default function App() {
             : `You have reached ${destName}. Have a safe journey.`;
       speak(message, lang, vEnabled, speechRateRef.current);
       return;
+    }
+
+    if (tl && !alerted200mRef.current) {
+      const totalArc = tl.totalArcDistanceM ?? tl.stops[lastIdx]?.globalArcDistanceM ?? 0;
+      const remDistM = Math.max(0, totalArc - arcAtStop);
+      if (totalArc > 0 && remDistM <= 200) {
+        fireDestinationApproachAlert(destName, route.stops_kn?.[lastIdx], Math.round(remDistM));
+        return;
+      }
     }
 
     const currName = route.stops[nextIdx];
@@ -2383,6 +2697,19 @@ export default function App() {
       }
       const raw = (now - anim.startTimeMs) / anim.durationMs;
       if (raw < 1) {
+        const tl = gpsTimelineRef.current;
+        if (tl && !alerted200mRef.current) {
+          const fromDist = tl.stops[anim.fromStopIndex]?.globalArcDistanceM ?? 0;
+          const toDist = tl.stops[anim.toStopIndex]?.globalArcDistanceM ?? fromDist;
+          const currentArc = fromDist + (toDist - fromDist) * Math.max(0, raw);
+          const totalArc = tl.totalArcDistanceM ?? tl.stops[route.stops.length - 1]?.globalArcDistanceM ?? 0;
+          const remToDestM = Math.max(0, totalArc - currentArc);
+          if (totalArc > 0 && remToDestM <= 200) {
+            const lastIdx = route.stops.length - 1;
+            const destStopName = route.stops[lastIdx] || destStateRef.current.text;
+            fireDestinationApproachAlert(destStopName, route.stops_kn?.[lastIdx], Math.round(remToDestM));
+          }
+        }
         emitSimulationSnapshot();
         rafIdRef.current = window.requestAnimationFrame(stepFrame);
         return;
@@ -2495,6 +2822,11 @@ export default function App() {
     setViaFocusedIdx(null);
     setLastBusWarning(null);
     setConductorContext(null);
+    alerted200mRef.current = false;
+    setApproachAlertModal(null);
+    setActiveShare(null);
+    activeShareRef.current = null;
+    setShareError('');
     setRoutes([]);
     setNearbyAlternatives([]);
     setLastPlanResult(null);
@@ -3236,6 +3568,12 @@ export default function App() {
     lastBusWarning,
     onApplySafeLeaveBy: handleApplySafeLeaveBy,
     onOpenConductorCard: setConductorContext,
+    activeShare,
+    shareBusy,
+    shareError,
+    onStartShare: handleStartShare,
+    onStopShare: handleStopShare,
+    buildShareHref,
     userLocation,
     highlightedAttraction,
     activeSpokenAttractionId,
@@ -3247,6 +3585,21 @@ export default function App() {
     onConfirmAddAttraction: handleConfirmAddAttraction,
     onCancelAddAttraction: handleCancelAddAttraction,
   };
+
+  if (sharedToken) {
+    return (
+      <SharedJourneyViewer
+        token={sharedToken}
+        onPlanNewTrip={() => {
+          setSharedToken(null);
+          if (typeof window !== 'undefined') {
+            const nextUrl = `${window.location.pathname}${window.location.hash}`;
+            window.history.replaceState({}, '', nextUrl || '/');
+          }
+        }}
+      />
+    );
+  }
 
   return (
     <div className="app-shell">
@@ -3996,6 +4349,12 @@ export default function App() {
                   lastBusWarning={lastBusWarning}
                   onApplySafeLeaveBy={handleApplySafeLeaveBy}
                   onOpenConductorCard={setConductorContext}
+                  activeShare={activeShare}
+                  shareBusy={shareBusy}
+                  shareError={shareError}
+                  onStartShare={handleStartShare}
+                  onStopShare={handleStopShare}
+                  buildShareHref={buildShareHref}
                   userLocation={userLocation}
                   highlightedAttraction={highlightedAttraction}
                   activeSpokenAttractionId={activeSpokenAttractionId}
@@ -4098,6 +4457,21 @@ export default function App() {
         isOpen={Boolean(conductorContext)}
         context={conductorContext}
         onClose={() => setConductorContext(null)}
+      />
+
+      {/* AUTOMATIC 200M DESTINATION APPROACH POP-UP ALERT */}
+      <DestinationApproachModal
+        isOpen={Boolean(approachAlertModal)}
+        language={language}
+        destinationName={approachAlertModal?.stopName || ''}
+        destinationNameKn={approachAlertModal?.stopNameKn}
+        busLabel={approachAlertModal?.routeShortName || 'BMTC'}
+        distanceMeters={approachAlertModal?.distanceM ?? 200}
+        onAcknowledge={() => setApproachAlertModal(null)}
+        onRecover={() => {
+          setApproachAlertModal(null);
+          useMissedStopFlow();
+        }}
       />
 
       {/* GROUNDED GEMINI TIER-2 AI CO-PILOT */}

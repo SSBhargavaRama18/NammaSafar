@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import patch
@@ -2209,6 +2209,113 @@ F25,R_M3,,,
         self.assertEqual(st_fb, 200)
         self.assertEqual(res_fb["source"], "fallback")
         self.assertIn("Vajra", res_fb["reply"])
+
+    def test_live_share_create_update_fetch_and_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "test_bmtc.sqlite"
+            app = create_app(db_path=db_path)
+
+            # 1. Invalid share duration fails validation
+            st_bad, _err_bad = call_api(
+                app,
+                "POST",
+                "/api/share/create",
+                json_body={
+                    "origin_name": "Kengeri",
+                    "destination_name": "Banashankari",
+                    "route_summary": {"id": "r1", "line_name": "375-D"},
+                    "duration_minutes": 45,
+                },
+            )
+            self.assertEqual(st_bad, 422)
+
+            # 2. Valid create (30 min) writes to temp runtime.sqlite next to db_path
+            base_now = datetime(2026, 12, 13, 10, 0, 0, tzinfo=timezone.utc)
+            with patch("app.share_store._utc_now", return_value=base_now):
+                st_create, created = call_api(
+                    app,
+                    "POST",
+                    "/api/share/create",
+                    json_body={
+                        "origin_name": "Kengeri",
+                        "destination_name": "Banashankari",
+                        "via_stops": [{"stop": "Jayanagar", "stay_minutes": 30}],
+                        "route_summary": {
+                            "id": "r-375",
+                            "line_name": "BMTC 375-D",
+                            "stops": ["Kengeri", "Jayanagar", "Banashankari"],
+                        },
+                        "geometry": {
+                            "route_id": "r-375",
+                            "polyline": [[12.91, 77.48], [12.92, 77.58]],
+                            "stop_coords": [],
+                            "geometry_source": "test",
+                            "total_distance_m": 12000,
+                            "cum_distances_m": [0, 12000],
+                            "stop_arc_distances_m": [0, 12000],
+                        },
+                        "duration_minutes": 30,
+                        "initial_lat": 12.91,
+                        "initial_lng": 77.48,
+                        "initial_stop_name": "Kengeri",
+                        "initial_stops_remaining": 2,
+                    },
+                )
+                self.assertEqual(st_create, 200)
+                token = created["token"]
+                self.assertTrue(len(token) >= 16)
+                self.assertEqual(created["duration_minutes"], 30)
+                self.assertTrue((tmp_dir / "runtime.sqlite").exists())
+
+            # 3. Public GET returns live state before expiry
+            with patch("app.share_store._utc_now", return_value=base_now + timedelta(minutes=5)):
+                st_get, shared = call_api(app, "GET", f"/api/share/{token}")
+                self.assertEqual(st_get, 200)
+                self.assertFalse(shared["expired"])
+                self.assertEqual(shared["origin_name"], "Kengeri")
+                self.assertEqual(shared["destination_name"], "Banashankari")
+                self.assertEqual(shared["current_stop_name"], "Kengeri")
+                self.assertGreater(shared["remaining_seconds"], 1400)
+
+            # 4. Update position pushes smoothly
+            with patch("app.share_store._utc_now", return_value=base_now + timedelta(minutes=10)):
+                st_upd, upd = call_api(
+                    app,
+                    "POST",
+                    f"/api/share/{token}/update",
+                    json_body={
+                        "lat": 12.925,
+                        "lng": 77.585,
+                        "arc_distance_m": 6200,
+                        "current_stop_name": "Jayanagar",
+                        "stops_remaining": 1,
+                        "status": "live_gps",
+                    },
+                )
+                self.assertEqual(st_upd, 200)
+                self.assertFalse(upd["expired"])
+
+                st_get2, shared2 = call_api(app, "GET", f"/api/share/{token}")
+                self.assertEqual(st_get2, 200)
+                self.assertAlmostEqual(shared2["latest_lat"], 12.925, places=4)
+                self.assertEqual(shared2["current_stop_name"], "Jayanagar")
+                self.assertEqual(shared2["stops_remaining"], 1)
+
+            # 5. Once time >= expires_at_utc, GET and POST update return 410 expired: True
+            with patch("app.share_store._utc_now", return_value=base_now + timedelta(minutes=31)):
+                st_exp, exp_res = call_api(app, "GET", f"/api/share/{token}")
+                self.assertEqual(st_exp, 410)
+                self.assertTrue(exp_res["expired"])
+
+                st_upd_exp, upd_exp_res = call_api(
+                    app,
+                    "POST",
+                    f"/api/share/{token}/update",
+                    json_body={"lat": 12.93, "lng": 77.59, "stops_remaining": 0},
+                )
+                self.assertEqual(st_upd_exp, 410)
+                self.assertTrue(upd_exp_res["expired"])
 
 
 if __name__ == "__main__":

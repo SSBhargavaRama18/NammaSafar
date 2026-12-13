@@ -23,6 +23,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import {
+  ActiveShareSession,
   AttractionItem,
   getLanguageConfig,
   GpsAlertBanner,
@@ -31,6 +32,7 @@ import {
   NearbyAlternative,
   RouteGeometryResponse,
   RouteOption,
+  ShareDurationMinutes,
   SimulationSnapshot,
   StopCandidate,
   TrackingMode,
@@ -39,6 +41,7 @@ import {
 import { ConductorTicketContext } from './ConductorTicketModal';
 import { AttractionTripPreview, ExploreNearbyPanel } from './ExploreNearbyPanel';
 import { GeometryLoadStatus, RouteMapPreview } from './RouteJourneyMap';
+import { ShareJourneyControl } from './ShareJourneyControl';
 import {
   formatApproximateWalk,
   formatDisplayTime,
@@ -119,6 +122,12 @@ interface JourneySchematicCardProps {
   onPreviewAddAttraction?: (attraction: AttractionItem) => void;
   onConfirmAddAttraction?: () => void;
   onCancelAddAttraction?: () => void;
+  activeShare?: ActiveShareSession | null;
+  shareBusy?: boolean;
+  shareError?: string;
+  onStartShare?: (durationMinutes: ShareDurationMinutes) => Promise<ActiveShareSession | null>;
+  onStopShare?: () => void;
+  buildShareHref?: (session: ActiveShareSession) => string;
 }
 
 export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
@@ -186,6 +195,12 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   onPreviewAddAttraction,
   onConfirmAddAttraction,
   onCancelAddAttraction,
+  activeShare = null,
+  shareBusy = false,
+  shareError = '',
+  onStartShare,
+  onStopShare,
+  buildShareHref,
 }) => {
   const strings = getLanguageConfig(language);
   const [expandedStops, setExpandedStops] = useState<boolean>(true);
@@ -606,20 +621,32 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => (isSpeaking ? onStopSpeaking() : onSpeakGuide())}
-            className={isSpeaking ? 'cta-terracotta' : 'cta-terracotta'}
-            style={{
-              padding: '10px 15px',
-              fontSize: 12,
-              background: isSpeaking ? '#14171A' : '#E05A2B',
-              boxShadow: isSpeaking ? '0 0 0 2px #2DD4BF' : undefined,
-            }}
-          >
-            <Volume2 size={15} />
-            <span>{isSpeaking ? strings.stopAudioBtn : strings.speakInstructionsBtn}</span>
-          </button>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            {onStartShare && onStopShare && buildShareHref && (
+              <ShareJourneyControl
+                activeShare={activeShare}
+                shareBusy={shareBusy}
+                shareError={shareError}
+                onStartShare={onStartShare}
+                onStopShare={onStopShare}
+                buildShareHref={buildShareHref}
+              />
+            )}
+            <button
+              type="button"
+              onClick={() => (isSpeaking ? onStopSpeaking() : onSpeakGuide())}
+              className={isSpeaking ? 'cta-terracotta' : 'cta-terracotta'}
+              style={{
+                padding: '10px 15px',
+                fontSize: 12,
+                background: isSpeaking ? '#14171A' : '#E05A2B',
+                boxShadow: isSpeaking ? '0 0 0 2px #2DD4BF' : undefined,
+              }}
+            >
+              <Volume2 size={15} />
+              <span>{isSpeaking ? strings.stopAudioBtn : strings.speakInstructionsBtn}</span>
+            </button>
+          </div>
         </div>
 
         {/* Key Telemetry Strip (Strictly Real Backend Fields) */}

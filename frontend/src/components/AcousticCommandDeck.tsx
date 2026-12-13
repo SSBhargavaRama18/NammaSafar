@@ -281,8 +281,8 @@ export const AcousticCommandDeck: React.FC<AcousticCommandDeckProps> = ({
                 </div>
                 <p style={{ margin: '8px 0 0', fontSize: 12.5, lineHeight: 1.55 }}>
                   {wordsArray.map((word, idx) => {
-                    const isCurrent = idx === speechProgressIndex;
-                    const isSpoken = idx < speechProgressIndex;
+                    const isCurrent = speechProgressIndex >= 0 && idx === speechProgressIndex;
+                    const isSpoken = speechProgressIndex >= 0 && idx < speechProgressIndex;
                     return (
                       <span
                         key={`${word}-${idx}`}

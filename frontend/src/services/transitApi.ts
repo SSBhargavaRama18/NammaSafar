@@ -5,6 +5,9 @@ import {
   NearbyAttractionsResponse,
   RouteGeometryResponse,
   RouteOption,
+  ShareDurationMinutes,
+  SharedJourneyCreateResponse,
+  SharedJourneyPublicState,
   StopCandidate,
   ViaStopInput,
 } from '../types/transit';
@@ -278,4 +281,70 @@ export async function askAssistant(
     throw new Error('Could not reach NammaSafar AI Co-Pilot.');
   }
   return (await res.json()) as AssistantResponse;
+}
+
+export async function createSharedJourneyApi(payload: {
+  origin_name: string;
+  destination_name: string;
+  via_stops?: Array<{ stop_name: string; stay_minutes: number }>;
+  route_summary: RouteOption;
+  geometry: RouteGeometryResponse | null;
+  duration_minutes: ShareDurationMinutes;
+}): Promise<SharedJourneyCreateResponse> {
+  const res = await fetch('/api/share/create', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error('Could not create live share link.');
+  }
+  return (await res.json()) as SharedJourneyCreateResponse;
+}
+
+export async function updateSharedJourneyApi(
+  token: string,
+  payload: {
+    lat?: number | null;
+    lng?: number | null;
+    arc_distance_m?: number | null;
+    current_stop_name?: string | null;
+    stops_remaining?: number | null;
+    status?: string;
+  },
+): Promise<{ expired?: boolean; ok?: boolean }> {
+  const res = await fetch(`/api/share/${encodeURIComponent(token)}/update`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (res.status === 410) {
+    return { expired: true };
+  }
+  if (!res.ok) {
+    return { ok: false };
+  }
+  return (await res.json()) as { expired?: boolean; ok?: boolean };
+}
+
+export async function fetchSharedJourneyApi(
+  token: string,
+  signal?: AbortSignal,
+): Promise<SharedJourneyPublicState | null> {
+  const res = await fetch(`/api/share/${encodeURIComponent(token)}`, { signal });
+  if (res.status === 410) {
+    try {
+      const data = (await res.json()) as SharedJourneyPublicState;
+      return { ...data, expired: true, token };
+    } catch {
+      return { expired: true, token };
+    }
+  }
+  if (res.status === 404) {
+    return null;
+  }
+  if (!res.ok) {
+    throw new Error('Could not load shared journey.');
+  }
+  return (await res.json()) as SharedJourneyPublicState;
 }

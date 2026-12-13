@@ -810,7 +810,7 @@ export const RouteMapPreview: React.FC<RouteMapPreviewProps> = ({
           getSimulationSnapshot={getSimulationSnapshot}
           subscribeSimulation={subscribeSimulation}
           mapRole="preview"
-          heightPx={compact ? 182 : 214}
+          heightPx={compact ? 240 : 214}
           onTileIssueChange={setTileErrors}
         />
 

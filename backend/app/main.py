@@ -11,8 +11,8 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field, field_validator
 
 from app.assistant import run_gemini_assistant
 from app.attractions import find_nearby_attractions
@@ -27,6 +27,13 @@ from app.gtfs_planner import (
     plan_multi_journey,
     require_db,
     search_stops,
+)
+from app.share_store import (
+    ALLOWED_SHARE_DURATIONS,
+    DEFAULT_RUNTIME_DB_PATH,
+    create_shared_journey,
+    get_shared_journey,
+    update_shared_journey,
 )
 
 LOGGER = logging.getLogger("namma_safar.api")
@@ -84,6 +91,31 @@ class AssistantRequest(BaseModel):
     lang: str = Field(default="en-IN", max_length=16)
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
     context: Optional[dict[str, Any]] = None
+
+
+class ShareCreateRequest(BaseModel):
+    origin_name: str = Field(min_length=1, max_length=160)
+    destination_name: str = Field(min_length=1, max_length=160)
+    via_stops: list[dict[str, Any]] = Field(default_factory=list, max_length=3)
+    route_summary: dict[str, Any] = Field(default_factory=dict)
+    geometry: Optional[dict[str, Any]] = None
+    duration_minutes: int = Field(default=30)
+
+    @field_validator("duration_minutes")
+    @classmethod
+    def _validate_duration(cls, val: int) -> int:
+        if val not in ALLOWED_SHARE_DURATIONS:
+            raise ValueError("duration_minutes must be 15, 30, 60, or 120.")
+        return val
+
+
+class ShareUpdateRequest(BaseModel):
+    lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    arc_distance_m: Optional[float] = Field(default=None, ge=0)
+    current_stop_name: Optional[str] = Field(default=None, max_length=160)
+    stops_remaining: Optional[int] = Field(default=None, ge=0, le=500)
+    status: Optional[str] = Field(default=None, max_length=32)
 
 
 INDIAN_TTS_VOICES: dict[str, tuple[str, frozenset[str]]] = {
@@ -352,6 +384,19 @@ def _resolve_zip_path(db_path: Path) -> Path:
     if db_path != DEFAULT_DB_PATH:
         return db_path.parent / "bus.zip"
     return DEFAULT_ZIP_PATH
+
+
+def _resolve_runtime_db_path(app_instance: FastAPI) -> Path:
+    configured = getattr(app_instance.state, "runtime_db_path", None)
+    if configured:
+        return Path(configured)
+    env_path = os.environ.get("SAFARSAATHI_RUNTIME_DB")
+    if env_path:
+        return Path(env_path)
+    gtfs_configured = getattr(app_instance.state, "db_path", None)
+    if gtfs_configured and Path(gtfs_configured) != DEFAULT_DB_PATH:
+        return Path(gtfs_configured).parent / "runtime.sqlite"
+    return DEFAULT_RUNTIME_DB_PATH
 
 
 def _default_attractions_radius_m() -> int:
@@ -745,6 +790,54 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             )
         finally:
             conn.close()
+
+    @application.post("/api/share/create")
+    def share_create(request: ShareCreateRequest):
+        """Create an expiring live-journey share session stored in runtime.sqlite (never touches bmtc.sqlite)."""
+        return create_shared_journey(
+            _resolve_runtime_db_path(application),
+            origin_name=request.origin_name,
+            destination_name=request.destination_name,
+            via_stops=request.via_stops,
+            route_summary=request.route_summary,
+            geometry=request.geometry,
+            duration_minutes=request.duration_minutes,
+        )
+
+    @application.post("/api/share/{token}/update")
+    def share_update(token: str, request: ShareUpdateRequest):
+        """Update live coordinates / stop progress on an active non-expired shared journey."""
+        payload, status_tag = update_shared_journey(
+            _resolve_runtime_db_path(application),
+            token,
+            lat=request.lat,
+            lng=request.lng,
+            arc_distance_m=request.arc_distance_m,
+            current_stop_name=request.current_stop_name,
+            stops_remaining=request.stops_remaining,
+            status=request.status,
+        )
+        if status_tag == "NOT_FOUND":
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "SHARE_NOT_FOUND", "message": "Shared journey not found."},
+            )
+        if status_tag == "EXPIRED":
+            return JSONResponse(status_code=410, content={"expired": True, **(payload or {})})
+        return payload
+
+    @application.get("/api/share/{token}")
+    def share_get(token: str):
+        """Public read-only view of an active shared journey, or 410 {expired: true} once expired."""
+        payload, status_tag = get_shared_journey(_resolve_runtime_db_path(application), token)
+        if status_tag == "NOT_FOUND":
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "SHARE_NOT_FOUND", "message": "Shared journey link does not exist."},
+            )
+        if status_tag == "EXPIRED":
+            return JSONResponse(status_code=410, content={"expired": True, **(payload or {})})
+        return payload
 
     return application
 

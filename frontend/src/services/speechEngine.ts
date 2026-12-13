@@ -5,6 +5,7 @@ import {
   PlanResponse,
   RouteFare,
   RouteOption,
+  ShareDurationMinutes,
   SpeechRecognitionResultLike,
   SpeechWindow,
 } from '../types/transit';
@@ -977,7 +978,7 @@ export function buildRouteChoiceSpeech(route: RouteOption, language: Language, i
 }
 
 export function buildGpsStopAlertSpeech(
-  eventType: 'stage1' | 'stage2' | 'arrived' | 'overshoot' | 'off_route',
+  eventType: 'stage1' | 'stage2' | 'approach_200m' | 'arrived' | 'overshoot' | 'off_route',
   stopName: string,
   stopNameKn: string | null | undefined,
   language: Language,
@@ -985,6 +986,15 @@ export function buildGpsStopAlertSpeech(
   isTransferOrStopover = false,
 ): string {
   const stopKn = cleanKannadaStopForSpeech(stopNameKn, stopName);
+  if (eventType === 'approach_200m') {
+    if (language === 'hi-IN') {
+      return `ध्यान दें: आप अपनी मंज़िल ${stopName} के लगभग 200 मीटर पास आ गए हैं। कृपया उतरने के लिए तैयार रहें।`;
+    }
+    if (language === 'kn-IN') {
+      return `ಗಮನಿಸಿ: ನಿಮ್ಮ ಗಮ್ಯಸ್ಥಾನ ${stopKn} ಇನ್ನು ಸುಮಾರು 200 ಮೀಟರ್ ದೂರದಲ್ಲಿದೆ. ದಯವಿಟ್ಟು ಇಳಿಯಲು ಸಿದ್ಧರಾಗಿ.`;
+    }
+    return `Approaching destination ${stopName}, about 200 meters away. Please get ready to alight.`;
+  }
   if (eventType === 'stage1') {
     const rem = stopsRemaining ?? 2;
     if (language === 'hi-IN') {
@@ -1054,4 +1064,94 @@ export function buildConductorKannadaSpeech(
     return `ಶಕ್ತಿ ಪಾಸ್. ${stopSpoken} ಬಂದಾಗ ದಯವಿಟ್ಟು ತಿಳಿಸಿ.`;
   }
   return `${count} ${stopSpoken} ಟಿಕೆಟ್ ಕೊಡಿ. ${stopSpoken} ಬಂದಾಗ ದಯವಿಟ್ಟು ತಿಳಿಸಿ.`;
+}
+
+export type WeightedWordBoundary = {
+  index: number;
+  word: string;
+  charStart: number;
+  charEnd: number;
+  startFraction: number;
+  endFraction: number;
+};
+
+export function buildWeightedWordBoundaries(text: string): WeightedWordBoundary[] {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return [];
+
+  const tokens: Array<{ word: string; charStart: number; charEnd: number; weight: number }> = [];
+  const tokenRe = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(trimmed)) !== null) {
+    const word = match[0];
+    const coreLen = word.replace(/[.,!?।,:;·\-()]+/g, '').length;
+    const hasMajorPause = /[.,!?।]$/.test(word) ? 1.5 : 0;
+    const weight = Math.max(1, coreLen + hasMajorPause);
+    tokens.push({
+      word,
+      charStart: match.index,
+      charEnd: match.index + word.length,
+      weight,
+    });
+  }
+
+  const totalWeight = tokens.reduce((acc, item) => acc + item.weight, 0) || 1;
+  let cum = 0;
+  return tokens.map((item, index) => {
+    const startFraction = cum / totalWeight;
+    cum += item.weight;
+    const endFraction = index === tokens.length - 1 ? 1 : cum / totalWeight;
+    return {
+      index,
+      word: item.word,
+      charStart: item.charStart,
+      charEnd: item.charEnd,
+      startFraction,
+      endFraction,
+    };
+  });
+}
+
+export function getWordIndexForProgress(boundaries: WeightedWordBoundary[], progress: number): number {
+  if (boundaries.length === 0) return -1;
+  if (!Number.isFinite(progress) || progress < 0) return -1;
+  if (progress >= 1) return boundaries.length - 1;
+  for (let i = 0; i < boundaries.length; i += 1) {
+    if (progress < boundaries[i].endFraction) {
+      return i;
+    }
+  }
+  return boundaries.length - 1;
+}
+
+export function getWordIndexForCharOffset(boundaries: WeightedWordBoundary[], charIndex: number): number {
+  if (boundaries.length === 0) return -1;
+  if (!Number.isFinite(charIndex) || charIndex <= 0) return 0;
+  for (let i = 0; i < boundaries.length; i += 1) {
+    if (charIndex < boundaries[i].charEnd) {
+      return i;
+    }
+  }
+  return boundaries.length - 1;
+}
+
+export function formatShareDurationLabel(durationMinutes: ShareDurationMinutes): string {
+  if (durationMinutes === 60) return '1 hour';
+  if (durationMinutes === 120) return '2 hours';
+  return `${durationMinutes} min`;
+}
+
+export function buildWhatsAppShareUrl(params: {
+  originName: string;
+  destinationName: string;
+  busLabel: string;
+  durationMinutes: ShareDurationMinutes;
+  shareUrl: string;
+}): string {
+  const durLabel = formatShareDurationLabel(params.durationMinutes);
+  const busPart = params.busLabel ? ` (${params.busLabel})` : '';
+  const message =
+    `Track my live NammaSafar BMTC bus journey: ${params.originName} → ${params.destinationName}${busPart}.\n` +
+    `Valid for ${durLabel}: ${params.shareUrl}`;
+  return `https://wa.me/?text=${encodeURIComponent(message)}`;
 }

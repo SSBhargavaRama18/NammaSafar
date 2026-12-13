@@ -5,11 +5,16 @@ import {
   buildConductorKannadaSpeech,
   buildGpsStopAlertSpeech,
   buildRouteSummarySpeech,
+  buildWeightedWordBoundaries,
+  buildWhatsAppShareUrl,
   extractPlacesFromTranscript,
   extractViaStopPhrase,
   findBrowserVoice,
+  formatShareDurationLabel,
   formatSpokenFare,
   getPreferredNeuralVoice,
+  getWordIndexForCharOffset,
+  getWordIndexForProgress,
   isStandaloneViaCommand,
   looksLikeComplexAssistantQuestion,
   looksLikeRouteSentence,
@@ -768,4 +773,104 @@ test('Tier-2 Gemini complex-question routing leaves Tier-1 direct route & recove
   assert.equal(looksLikeComplexAssistantQuestion('Is Shakti pass valid on Vajra AC?'), true);
   assert.equal(looksLikeComplexAssistantQuestion('Places to visit near Lalbagh'), true);
   assert.equal(looksLikeRouteSentence('Which AC bus goes from Kengeri to MG Road and is Shakti scheme valid?'), false);
+});
+
+test('weighted word-boundary audio sync, 200m approach trigger, and WhatsApp share helpers', () => {
+  // 1. Character-weighted word boundaries across uneven word lengths
+  const text = 'Go via ElectronicCity now';
+  const boundaries = buildWeightedWordBoundaries(text);
+  assert.equal(boundaries.length, 4);
+  assert.equal(boundaries[0].word, 'Go');
+  assert.equal(boundaries[2].word, 'ElectronicCity');
+  // ElectronicCity occupies most of the character budget -> progress 0.5 should land on word 2
+  assert.equal(getWordIndexForProgress(boundaries, 0.02), 0);
+  assert.equal(getWordIndexForProgress(boundaries, 0.5), 2);
+  assert.equal(getWordIndexForProgress(boundaries, 0.99), 3);
+  assert.equal(getWordIndexForCharOffset(boundaries, 7), 2);
+  assert.equal(getWordIndexForCharOffset(boundaries, 22), 3);
+
+  // 2. 200m destination approach alert triggers once per trip when distanceToDestinationM <= 200
+  const syntheticRoute: RouteOption = {
+    id: 'approach-test',
+    line_name: '375-D',
+    duration_min: 10,
+    stops_count: 3,
+    stops: ['Start Stop', 'Mid Stop', 'End Stop'],
+    fare: null,
+    segments: [
+      {
+        mode: 'bus',
+        line_name: '375-D',
+        route_short_name: '375-D',
+        board_stop: 'Start Stop',
+        alight_stop: 'End Stop',
+        duration_min: 10,
+        stops: ['Start Stop', 'Mid Stop', 'End Stop'],
+      },
+    ],
+  };
+  const syntheticGeom: RouteGeometryResponse = {
+    route_id: 'approach-test',
+    bounds: [
+      [12.9000, 77.5000],
+      [12.9000, 77.5100],
+    ],
+    legs: [
+      {
+        leg_index: 0,
+        geometry_source: 'shape_dist_traveled',
+        is_approximate: false,
+        total_distance_m: 1085,
+        coordinates: [
+          [12.9000, 77.5000],
+          [12.9000, 77.5050],
+          [12.9000, 77.5100],
+        ],
+        cum_distances_m: [0, 542, 1085],
+        stops: [
+          { stop_index: 0, stop_id: 's1', stop_sequence: 1, stop_name: 'Start Stop', lat: 12.9000, lon: 77.5000, distance_along_leg_m: 0 },
+          { stop_index: 1, stop_id: 's2', stop_sequence: 2, stop_name: 'Mid Stop', lat: 12.9000, lon: 77.5050, distance_along_leg_m: 542 },
+          { stop_index: 2, stop_id: 's3', stop_sequence: 3, stop_name: 'End Stop', lat: 12.9000, lon: 77.5100, distance_along_leg_m: 1085 },
+        ],
+      },
+    ],
+  };
+  const timeline = buildRouteTimeline(syntheticRoute, syntheticGeom);
+  let state = createInitialGpsTrackerState();
+  // Move within ~150m of End Stop (lng 77.5086 is ~150m west of 77.5100)
+  const rApproach = evaluateGpsProgress(timeline, state, {
+    lat: 12.9000,
+    lng: 77.5086,
+    accuracy: 10,
+  });
+  state = rApproach.state;
+  assert.equal(rApproach.accepted, true);
+  assert.ok((rApproach.snap?.distanceToDestinationM ?? 999) <= 200);
+  assert.ok(rApproach.events.some((ev) => ev.type === 'approach_200m'));
+
+  // Second fix still inside 200m does NOT re-trigger approach_200m
+  const rApproach2 = evaluateGpsProgress(timeline, state, {
+    lat: 12.9000,
+    lng: 77.5089,
+    accuracy: 10,
+  });
+  assert.equal(rApproach2.events.some((ev) => ev.type === 'approach_200m'), false);
+
+  // 3. Share duration formatting & WhatsApp URL encoding
+  assert.equal(formatShareDurationLabel(15), '15 min');
+  assert.equal(formatShareDurationLabel(30), '30 min');
+  assert.equal(formatShareDurationLabel(60), '1 hour');
+  assert.equal(formatShareDurationLabel(120), '2 hours');
+
+  const waUrl = buildWhatsAppShareUrl({
+    originName: 'Kengeri',
+    destinationName: 'Banashankari',
+    busLabel: '375-D -> 210-AA',
+    durationMinutes: 60,
+    shareUrl: 'https://nammabus.example/?share=abc123',
+  });
+  assert.ok(waUrl.startsWith('https://wa.me/?text='));
+  assert.ok(decodeURIComponent(waUrl).includes('Kengeri → Banashankari'));
+  assert.ok(decodeURIComponent(waUrl).includes('https://nammabus.example/?share=abc123'));
+  assert.ok(decodeURIComponent(waUrl).includes('1 hour'));
 });

@@ -22,6 +22,7 @@ backend/data/gtfs/*.sqlite*
 backend/data/gtfs/*.db*
 backend/data/gtfs/*.tmp*
 backend/data/gtfs/*.part
+backend/data/runtime.sqlite*
 
 # OS / editor / logs
 .DS_Store

@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AttractionItem,
   GpsAlertBanner,
   Language,
   RouteGeometryResponse,
@@ -54,6 +55,8 @@ export type SharedMapSimulationProps = {
   gpsAlert?: GpsAlertBanner | null;
   onTriggerOvershootRecovery?: (stopName: string) => void;
   userLocation?: UserLocationPoint | null;
+  highlightedAttraction?: AttractionItem | null;
+  onClearHighlightedAttraction?: () => void;
   getSimulationSnapshot: () => SimulationSnapshot;
   subscribeSimulation: (listener: (snap: SimulationSnapshot) => void) => () => void;
   onStartJourney: () => void;
@@ -180,6 +183,19 @@ function makeUserLocationIcon(): L.DivIcon {
   });
 }
 
+function makeAttractionIcon(): L.DivIcon {
+  return L.divIcon({
+    className: 'ns-map-div-icon',
+    iconSize: [30, 30],
+    iconAnchor: [15, 28],
+    html: `<div class="ns-attraction-pin" title="Highlighted attraction">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+        <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z"/>
+      </svg>
+    </div>`,
+  });
+}
+
 function getLegColor(legIdx: number, isAcOrVajra: boolean): string {
   if (isAcOrVajra) return '#1D4ED8';
   if (legIdx === 0) return '#0F766E';
@@ -188,6 +204,7 @@ function getLegColor(legIdx: number, isAcOrVajra: boolean): string {
 }
 
 type LeafletCanvasProps = {
+  language?: Language;
   timeline: RouteTimeline;
   interactive: boolean;
   viewMode: 'full' | 'follow';
@@ -195,6 +212,7 @@ type LeafletCanvasProps = {
   activeJourney: boolean;
   userLocation?: UserLocationPoint | null;
   focusUserSeq?: number;
+  highlightedAttraction?: AttractionItem | null;
   getSimulationSnapshot: () => SimulationSnapshot;
   subscribeSimulation: (listener: (snap: SimulationSnapshot) => void) => () => void;
   mapRole: 'preview' | 'expanded';
@@ -203,6 +221,7 @@ type LeafletCanvasProps = {
 };
 
 const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
+  language = 'en',
   timeline,
   interactive,
   viewMode,
@@ -210,6 +229,7 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
   activeJourney,
   userLocation = null,
   focusUserSeq = 0,
+  highlightedAttraction = null,
   getSimulationSnapshot,
   subscribeSimulation,
   mapRole,
@@ -221,6 +241,7 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
   const routeGroupRef = useRef<L.LayerGroup | null>(null);
   const stopsGroupRef = useRef<L.LayerGroup | null>(null);
   const userGroupRef = useRef<L.LayerGroup | null>(null);
+  const attractionGroupRef = useRef<L.LayerGroup | null>(null);
   const busGroupRef = useRef<L.LayerGroup | null>(null);
   const busMarkerRef = useRef<L.Marker | null>(null);
   const lastVehicleVisualRef = useRef<string>('');
@@ -354,12 +375,14 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
     const routeGroup = L.layerGroup().addTo(map);
     const stopsGroup = L.layerGroup().addTo(map);
     const userGroup = L.layerGroup().addTo(map);
+    const attractionGroup = L.layerGroup().addTo(map);
     const busGroup = L.layerGroup().addTo(map);
 
     mapRef.current = map;
     routeGroupRef.current = routeGroup;
     stopsGroupRef.current = stopsGroup;
     userGroupRef.current = userGroup;
+    attractionGroupRef.current = attractionGroup;
     busGroupRef.current = busGroup;
 
     // Force Leaflet size invalidation once laid out (important inside modal transitions).
@@ -616,6 +639,59 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusUserSeq]);
 
+  // Highlight selected attraction entrance on its own layer and restore route camera when cleared.
+  const prevAttractionIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const attractionGroup = attractionGroupRef.current;
+    const map = mapRef.current;
+    if (!attractionGroup || !map) return;
+    attractionGroup.clearLayers();
+
+    if (!highlightedAttraction) {
+      if (prevAttractionIdRef.current !== null) {
+        prevAttractionIdRef.current = null;
+        if (viewModeRef.current === 'follow') {
+          applyBusPosition(getSimulationSnapshot(), true, false);
+        } else if (timelineRef.current.bounds) {
+          map.fitBounds(timelineRef.current.bounds, {
+            padding: interactive ? [30, 30] : [20, 20],
+            maxZoom: 16,
+            animate: false,
+          });
+        }
+      }
+      return;
+    }
+
+    prevAttractionIdRef.current = highlightedAttraction.id;
+    const shortLang: 'en' | 'hi' | 'kn' =
+      language === 'hi-IN' ? 'hi' : language === 'kn-IN' ? 'kn' : 'en';
+    const name = highlightedAttraction.name[shortLang] || highlightedAttraction.name.en;
+    const entrance =
+      highlightedAttraction.entrance_label[shortLang] || highlightedAttraction.entrance_label.en;
+    const marker = L.marker([highlightedAttraction.lat, highlightedAttraction.lon], {
+      icon: makeAttractionIcon(),
+      zIndexOffset: 980,
+    });
+    marker.bindTooltip(
+      `<strong>${escapeHtml(name)}</strong><br/><span>${escapeHtml(entrance)}</span>`,
+      {
+        direction: 'top',
+        offset: [0, -24],
+        permanent: true,
+        className: 'ns-map-tooltip ns-map-tooltip-attraction',
+      },
+    );
+    marker.addTo(attractionGroup);
+    map.setView([highlightedAttraction.lat, highlightedAttraction.lon], interactive ? 16 : 15, {
+      animate: false,
+    });
+    if (containerRef.current) {
+      containerRef.current.dataset.highlightedAttraction = highlightedAttraction.id;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [highlightedAttraction, language, interactive]);
+
   // Subscribe to shared rAF animation ticks cleanly without React re-renders.
   useEffect(() => {
     const unsubscribe = subscribeSimulation((snap) => {
@@ -652,6 +728,7 @@ export const RouteMapPreview: React.FC<RouteMapPreviewProps> = ({
   isAnimating,
   trackingMode = 'simulated',
   userLocation = null,
+  highlightedAttraction = null,
   getSimulationSnapshot,
   subscribeSimulation,
   onOpenExpanded,
@@ -722,12 +799,14 @@ export const RouteMapPreview: React.FC<RouteMapPreviewProps> = ({
         aria-label={`Expand map for ${route.label}`}
       >
         <LeafletRouteCanvas
+          language={language}
           timeline={timeline}
           interactive={false}
           viewMode="full"
           stopIndex={stopIndex}
           activeJourney={activeJourney}
           userLocation={userLocation}
+          highlightedAttraction={highlightedAttraction}
           getSimulationSnapshot={getSimulationSnapshot}
           subscribeSimulation={subscribeSimulation}
           mapRole="preview"
@@ -806,6 +885,8 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
   gpsAlert = null,
   onTriggerOvershootRecovery,
   userLocation = null,
+  highlightedAttraction = null,
+  onClearHighlightedAttraction,
   getSimulationSnapshot,
   subscribeSimulation,
   onStartJourney,
@@ -983,6 +1064,22 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               </button>
             </div>
 
+            {highlightedAttraction && onClearHighlightedAttraction && (
+              <button
+                type="button"
+                onClick={onClearHighlightedAttraction}
+                className="ns-expand-map-btn"
+                style={{
+                  borderColor: 'rgba(224, 90, 43, 0.45)',
+                  background: '#FFF7ED',
+                  color: '#C2410C',
+                }}
+              >
+                <ArrowRight size={13} style={{ transform: 'rotate(180deg)' }} />
+                <span>Back to journey</span>
+              </button>
+            )}
+
             {userLocation && (
               <button
                 type="button"
@@ -1013,6 +1110,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
         <div className={isMobile ? 'ns-map-modal-body mobile' : 'ns-map-modal-body'}>
           <div className="ns-map-stage-col">
             <LeafletRouteCanvas
+              language={language}
               timeline={timeline}
               interactive
               viewMode={viewMode}
@@ -1020,6 +1118,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               activeJourney={activeJourney}
               userLocation={userLocation}
               focusUserSeq={focusUserSeq}
+              highlightedAttraction={highlightedAttraction}
               getSimulationSnapshot={getSimulationSnapshot}
               subscribeSimulation={subscribeSimulation}
               mapRole="expanded"

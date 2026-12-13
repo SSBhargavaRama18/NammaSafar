@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { AcousticCommandDeck } from './components/AcousticCommandDeck';
 import { ConductorTicketContext, ConductorTicketModal } from './components/ConductorTicketModal';
+import { AttractionTripPreview } from './components/ExploreNearbyPanel';
 import { JourneySchematicCard } from './components/JourneySchematicCard';
 import { MobileCommuterView, MobileTab } from './components/MobileCommuterView';
 import { ExpandedRouteMapModal, GeometryLoadStatus } from './components/RouteJourneyMap';
@@ -53,6 +54,7 @@ import {
   synthesizeKannadaTtsBlob,
 } from './services/transitApi';
 import {
+  AttractionItem,
   getLanguageConfig,
   GpsAlertBanner,
   HealthResponse,
@@ -230,6 +232,17 @@ export default function App() {
   const [scheduleNote, setScheduleNote] = useState('');
   const [loading, setLoading] = useState(false);
   const [gtfsHealth, setGtfsHealth] = useState<HealthResponse | null>(null);
+  const [highlightedAttraction, setHighlightedAttraction] = useState<AttractionItem | null>(null);
+  const [activeSpokenAttractionId, setActiveSpokenAttractionId] = useState<string | null>(null);
+  const [attractionTripPreview, setAttractionTripPreview] = useState<AttractionTripPreview | null>(null);
+  const attractionPreviewAbortRef = useRef<AbortController | null>(null);
+  const attractionPreviewPayloadRef = useRef<{
+    attraction: AttractionItem;
+    payload: PlanResponse;
+    nextViaStops: ViaStopInput[];
+    nextDestName: string;
+    nextDestId: string;
+  } | null>(null);
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const recognitionSessionSeqRef = useRef(0);
@@ -476,6 +489,7 @@ export default function App() {
     }
     activeAudioUrlRef.current = null;
     setSpeaking(false);
+    setActiveSpokenAttractionId(null);
     setSpeechProgressIndex(0);
   }
 
@@ -910,6 +924,10 @@ export default function App() {
     setAmbiguousDest([]);
     setAmbiguousVia({});
     setNearbyAlternatives([]);
+    setHighlightedAttraction(null);
+    attractionPreviewAbortRef.current?.abort();
+    attractionPreviewPayloadRef.current = null;
+    setAttractionTripPreview(null);
     cancelSimulationAnimation(true);
     geometryAbortRef.current?.abort();
     setRouteGeometry(null);
@@ -2200,6 +2218,10 @@ export default function App() {
 
   function chooseRoute(index: number) {
     cancelSimulationAnimation(true);
+    setHighlightedAttraction(null);
+    attractionPreviewAbortRef.current?.abort();
+    attractionPreviewPayloadRef.current = null;
+    setAttractionTripPreview(null);
     setSelectedRoute(index);
     const route = routes[index];
     if (route) {
@@ -2261,7 +2283,171 @@ export default function App() {
     departureTimeDirtyRef.current = false;
     setServiceDate(getBengaluruTodayIso());
     setDepartureTime(getBengaluruCurrentHHMM());
+    setHighlightedAttraction(null);
+    setActiveSpokenAttractionId(null);
+    attractionPreviewAbortRef.current?.abort();
+    attractionPreviewPayloadRef.current = null;
+    setAttractionTripPreview(null);
     setStatus('Ready when you are');
+  }
+
+  useEffect(() => {
+    if (!speaking) {
+      setActiveSpokenAttractionId(null);
+    }
+  }, [speaking]);
+
+  function toShortLang(lang: Language): 'en' | 'hi' | 'kn' {
+    return lang === 'hi-IN' ? 'hi' : lang === 'kn-IN' ? 'kn' : 'en';
+  }
+
+  function handleShowAttractionOnMap(attraction: AttractionItem) {
+    setHighlightedAttraction(attraction);
+  }
+
+  function handleClearAttractionHighlight() {
+    setHighlightedAttraction(null);
+  }
+
+  function handleHearAttraction(attraction: AttractionItem) {
+    const shortLang = toShortLang(language);
+    const name = attraction.name[shortLang] || attraction.name.en;
+    const desc = attraction.description[shortLang] || attraction.description.en;
+    const text = `${name}. ${desc}`;
+    setActiveSpokenAttractionId(attraction.id);
+    speak(text, language, true);
+  }
+
+  async function handlePreviewAddAttraction(attraction: AttractionItem) {
+    const finalSeg = activeRoute?.segments?.[activeRoute.segments.length - 1];
+    const origDestId = finalSeg?.alighting_stop?.stop_id || destinationStopId || null;
+    const origDestName = finalSeg?.alighting_stop?.stop_name || destination || '';
+
+    if ((!origin.trim() && !originStopId) || !origDestName) {
+      setAttractionTripPreview({
+        status: 'unavailable',
+        attraction,
+        reason: 'Select an origin and destination route first.',
+      });
+      return;
+    }
+
+    if (viaStopsRef.current.length >= 3) {
+      setAttractionTripPreview({
+        status: 'unavailable',
+        attraction,
+        reason: 'Maximum 3 intermediate stopovers reached. Remove a stopover before adding this place.',
+      });
+      return;
+    }
+
+    if (origDestId && attraction.nearest_stop_id === origDestId) {
+      setAttractionTripPreview({
+        status: 'unavailable',
+        attraction,
+        reason: `Your route already ends at ${attraction.nearest_stop_name} (${attraction.stop_distance_m} m straight-line to the entrance).`,
+      });
+      return;
+    }
+
+    attractionPreviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    attractionPreviewAbortRef.current = controller;
+    attractionPreviewPayloadRef.current = null;
+    setAttractionTripPreview({
+      status: 'loading',
+      attraction,
+    });
+
+    const nextViaStops: ViaStopInput[] = [
+      ...viaStopsRef.current,
+      { stop: origDestName, stop_id: origDestId, stay_minutes: 30 },
+    ];
+
+    try {
+      const outcome = await fetchPlanMulti({
+        origin: origin || (lastPlanResult?.origin ?? ''),
+        originStopId: originStopId || null,
+        viaStops: nextViaStops,
+        destination: attraction.nearest_stop_name,
+        destinationStopId: attraction.nearest_stop_id,
+        serviceDate,
+        departureTime,
+      });
+      if (controller.signal.aborted) return;
+
+      if (outcome.kind !== 'ok' || !outcome.result.routes || outcome.result.routes.length === 0) {
+        const msg =
+          outcome.kind === 'ok'
+            ? outcome.result.notice ||
+              `No feasible onward bus found from ${origDestName} to ${attraction.nearest_stop_name} after ${departureTime}. You can still view it on the map.`
+            : `No feasible onward bus found from ${origDestName} to ${attraction.nearest_stop_name} after ${departureTime}. You can still view it on the map.`;
+        setAttractionTripPreview({
+          status: 'unavailable',
+          attraction,
+          reason: msg,
+        });
+        return;
+      }
+
+      const payload = outcome.result;
+      const previewRoute = payload.routes[0];
+      const lastSeg = previewRoute.segments[previewRoute.segments.length - 1];
+      attractionPreviewPayloadRef.current = {
+        attraction,
+        payload,
+        nextViaStops,
+        nextDestName: attraction.nearest_stop_name,
+        nextDestId: attraction.nearest_stop_id,
+      };
+      setAttractionTripPreview({
+        status: 'ready',
+        attraction,
+        planResult: payload,
+        originalDestName: origDestName,
+        proposedStopName: lastSeg?.alighting_stop?.stop_name || attraction.nearest_stop_name,
+        stayMinutes: 30,
+      });
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : `Could not find a bus leg to ${attraction.nearest_stop_name}.`;
+      setAttractionTripPreview({
+        status: 'unavailable',
+        attraction,
+        reason: msg,
+      });
+    }
+  }
+
+  function handleConfirmAddAttraction() {
+    const saved = attractionPreviewPayloadRef.current;
+    if (!saved) return;
+    const { payload, nextViaStops, nextDestName, nextDestId, attraction } = saved;
+    cancelSimulationAnimation(true);
+    setViaStops(nextViaStops);
+    viaStopsRef.current = nextViaStops;
+    setDestination(nextDestName);
+    setDestinationStopId(nextDestId);
+    setRoutes(payload.routes);
+    setSelectedRoute(0);
+    setLastPlanResult(payload);
+    setNotice(payload.notice || '');
+    setScheduleNote(payload.schedule_note || '');
+    setHighlightedAttraction(null);
+    setAttractionTripPreview(null);
+    attractionPreviewPayloadRef.current = null;
+    const shortLang = toShortLang(language);
+    const label = attraction.name[shortLang] || attraction.name.en;
+    setStatus(`Added ${label} to your trip`);
+  }
+
+  function handleCancelAddAttraction() {
+    attractionPreviewAbortRef.current?.abort();
+    attractionPreviewPayloadRef.current = null;
+    setAttractionTripPreview(null);
   }
 
   function handleRunShortcut(sc: VoiceDemoShortcut) {
@@ -2640,6 +2826,15 @@ export default function App() {
     onApplySafeLeaveBy: handleApplySafeLeaveBy,
     onOpenConductorCard: setConductorContext,
     userLocation,
+    highlightedAttraction,
+    activeSpokenAttractionId,
+    attractionTripPreview,
+    onShowAttractionOnMap: handleShowAttractionOnMap,
+    onClearAttractionHighlight: handleClearAttractionHighlight,
+    onHearAttraction: handleHearAttraction,
+    onPreviewAddAttraction: handlePreviewAddAttraction,
+    onConfirmAddAttraction: handleConfirmAddAttraction,
+    onCancelAddAttraction: handleCancelAddAttraction,
   };
 
   return (
@@ -3391,6 +3586,15 @@ export default function App() {
                   onApplySafeLeaveBy={handleApplySafeLeaveBy}
                   onOpenConductorCard={setConductorContext}
                   userLocation={userLocation}
+                  highlightedAttraction={highlightedAttraction}
+                  activeSpokenAttractionId={activeSpokenAttractionId}
+                  attractionTripPreview={attractionTripPreview}
+                  onShowAttractionOnMap={handleShowAttractionOnMap}
+                  onClearAttractionHighlight={handleClearAttractionHighlight}
+                  onHearAttraction={handleHearAttraction}
+                  onPreviewAddAttraction={handlePreviewAddAttraction}
+                  onConfirmAddAttraction={handleConfirmAddAttraction}
+                  onCancelAddAttraction={handleCancelAddAttraction}
                 />
               </div>
             </div>
@@ -3463,6 +3667,8 @@ export default function App() {
           gpsAlert={gpsAlert}
           onTriggerOvershootRecovery={handleTriggerOvershootRecovery}
           userLocation={userLocation}
+          highlightedAttraction={highlightedAttraction}
+          onClearHighlightedAttraction={handleClearAttractionHighlight}
           getSimulationSnapshot={getSimulationSnapshot}
           subscribeSimulation={subscribeSimulation}
           onStartJourney={startJourney}

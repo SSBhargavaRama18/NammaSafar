@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AttractionItem,
   DEMO_VOICE_SHORTCUTS,
   getLanguageConfig,
   GpsAlertBanner,
@@ -48,6 +49,7 @@ import {
   VoiceState,
 } from '../types/transit';
 import { ConductorTicketContext } from './ConductorTicketModal';
+import { AttractionTripPreview, ExploreNearbyPanel } from './ExploreNearbyPanel';
 import { GeometryLoadStatus, RouteMapPreview } from './RouteJourneyMap';
 import {
   formatApproximateWalk,
@@ -185,6 +187,15 @@ interface MobileCommuterViewProps {
   onConfirmSpeechRoute?: () => void;
   onRepeatSpeechRoute?: () => void;
   onFlushSentenceField?: (val: string, field: 'origin' | 'destination') => void;
+  highlightedAttraction?: AttractionItem | null;
+  activeSpokenAttractionId?: string | null;
+  attractionTripPreview?: AttractionTripPreview | null;
+  onShowAttractionOnMap?: (attraction: AttractionItem) => void;
+  onClearAttractionHighlight?: () => void;
+  onHearAttraction?: (attraction: AttractionItem) => void;
+  onPreviewAddAttraction?: (attraction: AttractionItem) => void;
+  onConfirmAddAttraction?: () => void;
+  onCancelAddAttraction?: () => void;
 }
 
 function getMobileRouteDirectionText(route: RouteOption): string {
@@ -309,6 +320,15 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
   lastBusWarning = null,
   onApplySafeLeaveBy,
   onOpenConductorCard,
+  highlightedAttraction = null,
+  activeSpokenAttractionId = null,
+  attractionTripPreview = null,
+  onShowAttractionOnMap,
+  onClearAttractionHighlight,
+  onHearAttraction,
+  onPreviewAddAttraction,
+  onConfirmAddAttraction,
+  onCancelAddAttraction,
   dictationText = '',
   onDictationChange,
   onDictationSubmit,
@@ -1485,6 +1505,7 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                       gpsAlert={gpsAlert}
                       onTriggerOvershootRecovery={onTriggerOvershootRecovery}
                       userLocation={userLocation}
+                      highlightedAttraction={highlightedAttraction}
                       getSimulationSnapshot={getSimulationSnapshot}
                       subscribeSimulation={subscribeSimulation}
                       onStartJourney={onStartJourney}
@@ -1499,6 +1520,36 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                       onStopSpeaking={onStopSpeaking}
                       onOpenExpanded={onOpenExpandedMap}
                       expandButtonRef={expandButtonRef}
+                    />
+                  </div>
+                )}
+
+                {onShowAttractionOnMap && onClearAttractionHighlight && onHearAttraction && onPreviewAddAttraction && onConfirmAddAttraction && onCancelAddAttraction && (
+                  <div className="tactile-card" style={{ padding: 13 }}>
+                    <ExploreNearbyPanel
+                      compact
+                      language={language}
+                      route={activeRoute}
+                      destinationName={
+                        activeRoute.segments[activeRoute.segments.length - 1]?.alighting_stop?.stop_name ||
+                        destination
+                      }
+                      destinationStopId={
+                        activeRoute.segments[activeRoute.segments.length - 1]?.alighting_stop?.stop_id ||
+                        destinationStopId
+                      }
+                      userLocation={userLocation}
+                      highlightedAttractionId={highlightedAttraction?.id ?? null}
+                      isSpeaking={speaking}
+                      activeSpokenAttractionId={activeSpokenAttractionId}
+                      tripPreview={attractionTripPreview}
+                      onShowOnMap={onShowAttractionOnMap}
+                      onClearMapHighlight={onClearAttractionHighlight}
+                      onHearAttraction={onHearAttraction}
+                      onStopSpeaking={onStopSpeaking}
+                      onPreviewAddAttraction={onPreviewAddAttraction}
+                      onConfirmAddAttraction={onConfirmAddAttraction}
+                      onCancelAddAttraction={onCancelAddAttraction}
                     />
                   </div>
                 )}

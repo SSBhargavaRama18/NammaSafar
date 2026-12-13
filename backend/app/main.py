@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from app.attractions import find_nearby_attractions
 from app.gtfs_common import DEFAULT_DB_PATH, DEFAULT_ZIP_PATH, SOURCE_FEED_URL
 from app.gtfs_geometry import compute_itinerary_geometry
 from app.gtfs_importer import download_gtfs_zip, import_gtfs_zip
@@ -100,6 +101,15 @@ def _resolve_zip_path(db_path: Path) -> Path:
     if db_path != DEFAULT_DB_PATH:
         return db_path.parent / "bus.zip"
     return DEFAULT_ZIP_PATH
+
+
+def _default_attractions_radius_m() -> int:
+    raw = os.environ.get("SAFARSAATHI_ATTRACTIONS_RADIUS_M", "2000").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 2000
+    return max(100, min(5000, val))
 
 
 def _parse_cors_origins() -> list[str]:
@@ -311,6 +321,64 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
         finally:
             conn.close()
+
+    @application.get("/api/attractions/nearby")
+    def nearby_attractions(
+        lat: Optional[float] = Query(default=None, ge=-90, le=90),
+        lon: Optional[float] = Query(default=None, ge=-180, le=180),
+        stop_id: Optional[str] = Query(default=None, max_length=120),
+        radius_m: Optional[int] = Query(default=None, ge=100, le=5000),
+        limit: int = Query(default=3, ge=1, le=5),
+    ):
+        effective_radius = radius_m if radius_m is not None else _default_attractions_radius_m()
+        resolved_lat = lat
+        resolved_lon = lon
+        resolved_stop_name: Optional[str] = None
+
+        if (resolved_lat is None or resolved_lon is None) and stop_id:
+            try:
+                conn, _ = require_db(_resolve_db_path(application))
+            except PlannerError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
+            try:
+                row = conn.execute(
+                    "SELECT stop_name, stop_lat, stop_lon FROM stops WHERE stop_id = ? LIMIT 1",
+                    (stop_id.strip(),),
+                ).fetchone()
+            finally:
+                conn.close()
+            if row and row["stop_lat"] is not None and row["stop_lon"] is not None:
+                resolved_lat = float(row["stop_lat"])
+                resolved_lon = float(row["stop_lon"])
+                resolved_stop_name = str(row["stop_name"] or "")
+
+        if resolved_lat is None or resolved_lon is None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "MISSING_COORDINATES",
+                    "message": "Provide lat/lon or a GTFS stop_id with coordinates.",
+                },
+            )
+
+        items = find_nearby_attractions(
+            lat=resolved_lat,
+            lon=resolved_lon,
+            radius_m=effective_radius,
+            limit=limit,
+        )
+        return {
+            "center": {
+                "lat": resolved_lat,
+                "lon": resolved_lon,
+                "stop_id": stop_id,
+                "stop_name": resolved_stop_name,
+            },
+            "radius_m": effective_radius,
+            "distance_type": "straight-line",
+            "count": len(items),
+            "attractions": items,
+        }
 
     @application.post("/api/tts/kn")
     async def tts_kannada(request: KannadaTtsRequest):

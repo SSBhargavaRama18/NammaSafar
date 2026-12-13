@@ -1892,6 +1892,82 @@ F25,R_M3,,,
         self.assertIn("banashankari", expand_query_variants("banashankri"))
         self.assertIn("electronic city", expand_query_variants("electronicity"))
 
+    def test_attractions_nearby_lookup_and_filtering(self) -> None:
+        from app.attractions import load_attractions
+
+        catalog = load_attractions()
+        self.assertGreaterEqual(len(catalog), 10)
+        self.assertLessEqual(len(catalog), 15)
+        for item in catalog:
+            for lang in ("en", "hi", "kn"):
+                self.assertTrue(item["name"][lang].strip())
+                self.assertTrue(item["description"][lang].strip())
+                self.assertTrue(item["entrance_label"][lang].strip())
+            self.assertTrue(item["nearest_stop_id"].strip())
+            self.assertTrue(item["source_url"].startswith("http"))
+
+        app = create_app(db_path=self.db_path)
+
+        # 1. Near Cubbon Park / Vidhana Soudha (12.9764, 77.5929) -> sorted, max 3, <= 2000m.
+        st_ok, data_ok = call_api(
+            app,
+            "GET",
+            "/api/attractions/nearby",
+            query={"lat": 12.9764, "lon": 77.5929, "radius_m": 2000, "limit": 3},
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(data_ok["distance_type"], "straight-line")
+        self.assertEqual(data_ok["radius_m"], 2000)
+        self.assertGreaterEqual(len(data_ok["attractions"]), 1)
+        self.assertLessEqual(len(data_ok["attractions"]), 3)
+        dists = [row["distance_m"] for row in data_ok["attractions"]]
+        self.assertEqual(dists, sorted(dists))
+        self.assertTrue(all(d <= 2000 for d in dists))
+        self.assertEqual(data_ok["attractions"][0]["id"], "cubbon-park-queens-gate")
+
+        # 2. Outer area with no curated attractions inside 2 km -> honest empty list.
+        st_empty, data_empty = call_api(
+            app,
+            "GET",
+            "/api/attractions/nearby",
+            query={"lat": 12.7500, "lon": 77.4500, "radius_m": 2000, "limit": 3},
+        )
+        self.assertEqual(st_empty, 200)
+        self.assertEqual(data_empty["attractions"], [])
+
+        # 3. stop_id lookup resolves coordinates from SQLite and unknown stop_id returns 404.
+        zip_path = Path(self.db_path).parent / "attractions_stop.zip"
+        _write_gtfs_zip(
+            zip_path,
+            {
+                "agency.txt": "agency_id,agency_name,agency_url,agency_timezone\nBMTC,BMTC,https://mybmtc.karnataka.gov.in,Asia/Kolkata\n",
+                "stops.txt": "stop_id,stop_name,stop_lat,stop_lon,zone_id\nVIDHANA_STOP,Vidhana Soudha,12.9794,77.5912,Z1\n",
+                "routes.txt": "route_id,agency_id,route_short_name,route_long_name,route_type\nR1,BMTC,1,Loop,3\n",
+                "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nWK,1,1,1,1,1,1,1,20260101,20261231\n",
+                "trips.txt": "route_id,service_id,trip_id,trip_headsign,direction_id\nR1,WK,T1,Vidhana Soudha,0\n",
+                "stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type\nT1,08:00:00,08:00:00,VIDHANA_STOP,1,0,0\n",
+            },
+        )
+        import_gtfs_zip(zip_path=zip_path, db_path=self.db_path)
+
+        st_stop, data_stop = call_api(
+            app,
+            "GET",
+            "/api/attractions/nearby",
+            query={"stop_id": "VIDHANA_STOP", "radius_m": 2000, "limit": 3},
+        )
+        self.assertEqual(st_stop, 200)
+        self.assertEqual(data_stop["center"]["stop_name"], "Vidhana Soudha")
+        self.assertGreaterEqual(len(data_stop["attractions"]), 1)
+
+        st_missing, _ = call_api(
+            app,
+            "GET",
+            "/api/attractions/nearby",
+            query={"stop_id": "NON_EXISTENT_STOP_999"},
+        )
+        self.assertEqual(st_missing, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

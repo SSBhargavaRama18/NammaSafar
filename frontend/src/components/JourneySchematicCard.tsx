@@ -23,6 +23,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import {
+  AttractionItem,
   getLanguageConfig,
   GpsAlertBanner,
   Language,
@@ -36,6 +37,7 @@ import {
   UserLocationPoint,
 } from '../types/transit';
 import { ConductorTicketContext } from './ConductorTicketModal';
+import { AttractionTripPreview, ExploreNearbyPanel } from './ExploreNearbyPanel';
 import { GeometryLoadStatus, RouteMapPreview } from './RouteJourneyMap';
 import {
   formatApproximateWalk,
@@ -108,6 +110,15 @@ interface JourneySchematicCardProps {
   lastBusWarning?: LastBusWarning | null;
   onApplySafeLeaveBy?: (hhmm: string) => void;
   onOpenConductorCard?: (ctx: ConductorTicketContext) => void;
+  highlightedAttraction?: AttractionItem | null;
+  activeSpokenAttractionId?: string | null;
+  attractionTripPreview?: AttractionTripPreview | null;
+  onShowAttractionOnMap?: (attraction: AttractionItem) => void;
+  onClearAttractionHighlight?: () => void;
+  onHearAttraction?: (attraction: AttractionItem) => void;
+  onPreviewAddAttraction?: (attraction: AttractionItem) => void;
+  onConfirmAddAttraction?: () => void;
+  onCancelAddAttraction?: () => void;
 }
 
 export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
@@ -119,6 +130,7 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   origin,
   destination,
   originStopId,
+  destinationStopId,
   serviceDate,
   recoveryMode,
   onEnterRecovery,
@@ -165,6 +177,15 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   lastBusWarning = null,
   onApplySafeLeaveBy,
   onOpenConductorCard,
+  highlightedAttraction = null,
+  activeSpokenAttractionId = null,
+  attractionTripPreview = null,
+  onShowAttractionOnMap,
+  onClearAttractionHighlight,
+  onHearAttraction,
+  onPreviewAddAttraction,
+  onConfirmAddAttraction,
+  onCancelAddAttraction,
 }) => {
   const strings = getLanguageConfig(language);
   const [expandedStops, setExpandedStops] = useState<boolean>(true);
@@ -814,6 +835,7 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
           gpsAlert={gpsAlert}
           onTriggerOvershootRecovery={onTriggerOvershootRecovery}
           userLocation={userLocation}
+          highlightedAttraction={highlightedAttraction}
           getSimulationSnapshot={getSimulationSnapshot}
           subscribeSimulation={subscribeSimulation}
           onStartJourney={onStartJourney}
@@ -826,6 +848,35 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
           onOpenExpanded={onOpenExpandedMap}
           expandButtonRef={expandButtonRef}
         />
+      )}
+
+      {onShowAttractionOnMap && onClearAttractionHighlight && onHearAttraction && onPreviewAddAttraction && onConfirmAddAttraction && onCancelAddAttraction && (
+        <div className="ns-explore-desktop-slot">
+          <ExploreNearbyPanel
+            language={language}
+            route={activeRoute}
+            destinationName={
+              activeRoute.segments[activeRoute.segments.length - 1]?.alighting_stop?.stop_name ||
+              destination
+            }
+            destinationStopId={
+              activeRoute.segments[activeRoute.segments.length - 1]?.alighting_stop?.stop_id ||
+              destinationStopId
+            }
+            userLocation={userLocation}
+            highlightedAttractionId={highlightedAttraction?.id ?? null}
+            isSpeaking={isSpeaking}
+            activeSpokenAttractionId={activeSpokenAttractionId}
+            tripPreview={attractionTripPreview}
+            onShowOnMap={onShowAttractionOnMap}
+            onClearMapHighlight={onClearAttractionHighlight}
+            onHearAttraction={onHearAttraction}
+            onStopSpeaking={onStopSpeaking}
+            onPreviewAddAttraction={onPreviewAddAttraction}
+            onConfirmAddAttraction={onConfirmAddAttraction}
+            onCancelAddAttraction={onCancelAddAttraction}
+          />
+        </div>
       )}
 
       {/* Vertical Transit Spine & Interactive Walkthrough */}

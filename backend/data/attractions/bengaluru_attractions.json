@@ -1,0 +1,366 @@
+[
+  {
+    "id": "lalbagh-main-gate",
+    "category": "park",
+    "name": {
+      "en": "Lalbagh Botanical Garden",
+      "hi": "लालबाग़ बॉटनिकल गार्डन",
+      "kn": "ಲಾಲ್‌ಬಾಗ್ ಸಸ್ಯೋದ್ಯಾನ"
+    },
+    "entrance_label": {
+      "en": "West Main Gate (Siddapura / Lalbagh Road)",
+      "hi": "पश्चिम मुख्य द्वार (सिद्दापुरा / लालबाग़ रोड)",
+      "kn": "ಪಶ್ಚಿಮ ಮುಖ್ಯ ದ್ವಾರ (ಸಿದ್ದಾಪುರ / ಲಾಲ್‌ಬಾಗ್ ರಸ್ತೆ)"
+    },
+    "description": {
+      "en": "Historic 240-acre botanical garden famed for its Glass House, century-old trees, and peaceful lakeside walking paths.",
+      "hi": "कांचघर, सदियों पुराने पेड़ों और शांत झील किनारे टहलने के रास्तों के लिए प्रसिद्ध ऐतिहासिक 240 एकड़ का उद्यान।",
+      "kn": "ಗಾಜಿನ ಮನೆ, ಶತಮಾನಗಳಷ್ಟು ಹಳೆಯ ಮರಗಳು ಮತ್ತು ಶಾಂತ ಸರೋವರದ ನಡಿಗೆ ದಾರಿಗಳಿಗೆ ಹೆಸರಾದ ಐತಿಹಾಸಿಕ 240 ಎಕರೆ ಸಸ್ಯೋದ್ಯಾನ."
+    },
+    "lat": 12.9507,
+    "lon": 77.5848,
+    "nearest_stop_id": "OyrC3oWv",
+    "nearest_stop_name": "Lalbagh Main Gate",
+    "stop_distance_m": 384,
+    "source_url": "https://en.wikipedia.org/wiki/Lalbagh",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "cubbon-park-queens-gate",
+    "category": "park",
+    "name": {
+      "en": "Cubbon Park",
+      "hi": "कब्बन पार्क",
+      "kn": "ಕಬ್ಬನ್ ಪಾರ್ಕ್"
+    },
+    "entrance_label": {
+      "en": "Queen's Circle / Kasturba Road Gate",
+      "hi": "क्वीन्स सर्कल / कस्तूरबा रोड द्वार",
+      "kn": "ಕ್ವೀನ್ಸ್ ಸರ್ಕಲ್ / ಕಸ್ತೂರ್ಬಾ ರಸ್ತೆ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "Lush central green lung shaded by bamboo groves and rain trees, right beside Bengaluru's civic landmarks.",
+      "hi": "बांस के झुरमुट और हरे-भरे पेड़ों से घिरा बेंगलुरु के मध्य का शांत हरा-भरा पार्क।",
+      "kn": "ಬಿದಿರು ತೋಪುಗಳು ಮತ್ತು ಹಸಿರು ಮರಗಳಿಂದ ಕೂಡಿದ ಬೆಂಗಳೂರಿನ ಹೃದಯ ಭಾಗದ ವಿಶಾಲ ಉದ್ಯಾನ."
+    },
+    "lat": 12.9763,
+    "lon": 77.5929,
+    "nearest_stop_id": "ozdNYB8l",
+    "nearest_stop_name": "Vidhana Soudha Karnataka High Court",
+    "stop_distance_m": 271,
+    "source_url": "https://en.wikipedia.org/wiki/Cubbon_Park",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "vitm-museum",
+    "category": "museum",
+    "name": {
+      "en": "Visvesvaraya Industrial & Technological Museum",
+      "hi": "विश्वेश्वरैया औद्योगिक एवं प्रौद्योगिकी संग्रहालय",
+      "kn": "ವಿಶ್ವೇಶ್ವರಯ್ಯ ಕೈಗಾರಿಕಾ ಮತ್ತು ತಾಂತ್ರಿಕ ವಸ್ತುಸಂಗ್ರಹಾಲಯ"
+    },
+    "entrance_label": {
+      "en": "Kasturba Road Visitor Entrance",
+      "hi": "कस्तूरबा रोड दर्शक प्रवेश द्वार",
+      "kn": "ಕಸ್ತೂರ್ಬಾ ರಸ್ತೆ ಸಂದರ್ಶಕರ ಪ್ರವೇಶ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "Interactive science and engineering museum featuring hands-on physics exhibits, vintage engines, and space galleries.",
+      "hi": "भौतिकी के लाइव प्रयोगों, पुराने इंजनों और अंतरिक्ष दीर्घाओं वाला संवादात्मक विज्ञान संग्रहालय।",
+      "kn": "ಪ್ರಾಯೋಗಿಕ ವಿಜ್ಞಾನ ಪ್ರದರ್ಶನಗಳು, ಹಳೆಯ ಎಂಜಿನ್‌ಗಳು ಮತ್ತು ಬಾಹ್ಯಾಕಾಶ ಗ್ಯಾಲರಿಗಳಿರುವ ತಾಂತ್ರಿಕ ವಸ್ತುಸಂಗ್ರಹಾಲಯ."
+    },
+    "lat": 12.9752,
+    "lon": 77.5964,
+    "nearest_stop_id": "gfH7AA9u",
+    "nearest_stop_name": "Museum",
+    "stop_distance_m": 149,
+    "source_url": "https://www.vismuseum.gov.in/",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "govt-museum",
+    "category": "museum",
+    "name": {
+      "en": "Government Museum & Venkatappa Art Gallery",
+      "hi": "सरकारी संग्रहालय और वेंकटप्पा आर्ट गैलरी",
+      "kn": "ಸರ್ಕಾರಿ ವಸ್ತುಸಂಗ್ರಹಾಲಯ ಮತ್ತು ವೆಂಕಟಪ್ಪ ಕಲಾ ಗ್ಯಾಲರಿ"
+    },
+    "entrance_label": {
+      "en": "Kasturba Road Main Gate",
+      "hi": "कस्तूरबा रोड मुख्य द्वार",
+      "kn": "ಕಸ್ತೂರ್ಬಾ ರಸ್ತೆ ಮುಖ್ಯ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "One of India's oldest museums, showcasing Hoysala sculptures, ancient coins, and classical paintings.",
+      "hi": "होयसला मूर्तियों, प्राचीन सिक्कों और शास्त्रीय चित्रों को सहेजे भारत के सबसे पुराने संग्रहालयों में से एक।",
+      "kn": "ಹೊಯ್ಸಳ ಶಿಲ್ಪಗಳು, ಪ್ರಾಚೀನ ನಾಣ್ಯಗಳು ಮತ್ತು ಶಾಸ್ತ್ರೀಯ ಚಿತ್ರಕಲೆಗಳನ್ನು ಪ್ರದರ್ಶಿಸುವ ಹಳೆಯ ವಸ್ತುಸಂಗ್ರಹಾಲಯ."
+    },
+    "lat": 12.9746,
+    "lon": 77.5951,
+    "nearest_stop_id": "gfH7AA9u",
+    "nearest_stop_name": "Museum",
+    "stop_distance_m": 107,
+    "source_url": "https://en.wikipedia.org/wiki/Government_Museum,_Bangalore",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "vidhana-soudha",
+    "category": "heritage",
+    "name": {
+      "en": "Vidhana Soudha",
+      "hi": "विधान सौध",
+      "kn": "ವಿಧಾನ ಸೌಧ"
+    },
+    "entrance_label": {
+      "en": "Dr. Ambedkar Veedhi Public Viewpoint Gate",
+      "hi": "डॉ. आंबेडकर वीथी सार्वजनिक दृश्य द्वार",
+      "kn": "ಡಾ. ಅಂಬೇಡ್ಕರ್ ವೀದಿ ಸಾರ್ವಜನಿಕ ವೀಕ್ಷಣಾ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "Grand neo-Dravidian granite seat of Karnataka's state legislature, iconic for architectural photography from Ambedkar Veedhi.",
+      "hi": "कर्नाटक विधानमंडल की भव्य नव-द्रविड़ ग्रेनाइट इमारत, जो अपनी स्थापत्य कला के लिए प्रसिद्ध है।",
+      "kn": "ಕರ್ನಾಟಕ ರಾಜ್ಯ ಶಾಸಕಾಂಗದ ಭವ್ಯ ನವ-ದ್ರಾವಿಡ ಗ್ರಾನೈಟ್ ಕಟ್ಟಡ ಮತ್ತು ಬೆಂಗಳೂರಿನ ಪ್ರಮುಖ ಹೆಗ್ಗುರುತು."
+    },
+    "lat": 12.9797,
+    "lon": 77.5912,
+    "nearest_stop_id": "ozdNYB8l",
+    "nearest_stop_name": "Vidhana Soudha Karnataka High Court",
+    "stop_distance_m": 166,
+    "source_url": "https://en.wikipedia.org/wiki/Vidhana_Soudha",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "tipu-summer-palace",
+    "category": "heritage",
+    "name": {
+      "en": "Tipu Sultan's Summer Palace",
+      "hi": "टीपू सुल्तान का समर पैलेस",
+      "kn": "ಟಿಪ್ಪು ಸುಲ್ತಾನ್ ಬೇಸಿಗೆ ಅರಮನೆ"
+    },
+    "entrance_label": {
+      "en": "Albert Victor Road Visitor Gate (Chamarajpet)",
+      "hi": "अल्बर्ट विक्टर रोड दर्शक द्वार (चामराजपेट)",
+      "kn": "ಆಲ್ಬರ್ಟ್ ವಿಕ್ಟರ್ ರಸ್ತೆ ಸಂದರ್ಶಕರ ದ್ವಾರ (ಚಾಮರಾಜಪೇಟೆ)"
+    },
+    "description": {
+      "en": "18th-century Indo-Islamic teakwood palace with intricately carved pillars, balconies, and a small heritage gallery.",
+      "hi": "नक्काशीदार सागौन के स्तंभों और झरोखों वाला 18वीं सदी का इंडो-इस्लामिक ग्रीष्मकालीन महल।",
+      "kn": "ಕೆತ್ತನೆಯ ತೇಗದ ಕಂಬಗಳು ಮತ್ತು ಬಾಲ್ಕನಿಗಳನ್ನು ಹೊಂದಿರುವ 18ನೇ ಶತಮಾನದ ಇಂಡೋ-ಇಸ್ಲಾಮಿಕ್ ಅರಮನೆ."
+    },
+    "lat": 12.9593,
+    "lon": 77.5736,
+    "nearest_stop_id": "1PnCIipL",
+    "nearest_stop_name": "Makkala Koota",
+    "stop_distance_m": 144,
+    "source_url": "https://en.wikipedia.org/wiki/Tipu_Sultan%27s_Summer_Palace",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "bangalore-fort",
+    "category": "heritage",
+    "name": {
+      "en": "Bangalore Fort (Delhi Gate)",
+      "hi": "बेंगलुरु किला (दिल्ली गेट)",
+      "kn": "ಬೆಂಗಳೂರು ಕೋಟೆ (ದೆಹಲಿ ದ್ವಾರ)"
+    },
+    "entrance_label": {
+      "en": "Krishna Rajendra Road Main Gate",
+      "hi": "कृष्ण राजेंद्र रोड मुख्य द्वार",
+      "kn": "ಕೃಷ್ಣ ರಾಜೇಂದ್ರ ರಸ್ತೆ ಮುಖ್ಯ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "Preserved 18th-century stone bastion and arched Delhi Gate marking the historic core of old Bengaluru near KR Market.",
+      "hi": "केआर मार्केट के पास पुराने बेंगलुरु के ऐतिहासिक केंद्र को दर्शाता 18वीं सदी का पत्थर का किला और दिल्ली गेट।",
+      "kn": "ಕೆಆರ್ ಮಾರ್ಕೆಟ್ ಬಳಿಯ ಹಳೆಯ ಬೆಂಗಳೂರಿನ ಇತಿಹಾಸವನ್ನು ಸಾರುವ 18ನೇ ಶತಮಾನದ ಕಲ್ಲಿನ ಕೋಟೆ ಮತ್ತು ದ್ವಾರ."
+    },
+    "lat": 12.9628,
+    "lon": 77.5761,
+    "nearest_stop_id": "z3QUa7X4",
+    "nearest_stop_name": "KR Market",
+    "stop_distance_m": 98,
+    "source_url": "https://en.wikipedia.org/wiki/Bangalore_Fort",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "jn-planetarium",
+    "category": "science",
+    "name": {
+      "en": "Jawaharlal Nehru Planetarium",
+      "hi": "जवाहरलाल नेहरू तारामंडल",
+      "kn": "ಜವಾಹರಲಾಲ್ ನೆಹರು ತಾರಾಲಯ"
+    },
+    "entrance_label": {
+      "en": "Sri T. Chowdaiah Road Main Gate",
+      "hi": "श्री टी. चौडैया रोड मुख्य द्वार",
+      "kn": "ಶ್ರೀ ಟಿ. ಚೌಡಯ್ಯ ರಸ್ತೆ ಮುಖ್ಯ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "Popular astronomy dome and outdoor science park offering sky-theatre shows and hands-on space models.",
+      "hi": "आकाश-थिएटर शो और खुले विज्ञान पार्क के साथ खगोल विज्ञान सीखने का प्रमुख केंद्र।",
+      "kn": "ಆಕಾಶ-ಥಿಯೇಟರ್ ಪ್ರದರ್ಶನಗಳು ಮತ್ತು ಹೊರಾಂಗಣ ವಿಜ್ಞಾನ ಉದ್ಯಾನವನ್ನು ಹೊಂದಿರುವ ಪ್ರಸಿದ್ಧ ತಾರಾಲಯ."
+    },
+    "lat": 12.9849,
+    "lon": 77.5896,
+    "nearest_stop_id": "6p5r8WrC",
+    "nearest_stop_name": "SOPHIYA School",
+    "stop_distance_m": 96,
+    "source_url": "https://taralaya.karnataka.gov.in/",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "ngma-bengaluru",
+    "category": "museum",
+    "name": {
+      "en": "National Gallery of Modern Art",
+      "hi": "राष्ट्रीय आधुनिक कला संग्रहालय (NGMA)",
+      "kn": "ರಾಷ್ಟ್ರೀಯ ಆಧುನಿಕ ಕಲಾ ಗ್ಯಾಲರಿ (NGMA)"
+    },
+    "entrance_label": {
+      "en": "Palace Road Heritage Mansion Gate",
+      "hi": "पैलेस रोड हेरिटेज मेंशन द्वार",
+      "kn": "ಪ್ಯಾಲೇಸ್ ರಸ್ತೆ ಪಾರಂಪರಿಕ ಭವನ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "Modern Indian paintings, sculptures, and rotating art exhibitions housed inside a leafy colonial-era mansion.",
+      "hi": "हरे-भरे परिसर में स्थित औपनिवेशिक हवेली के भीतर आधुनिक भारतीय चित्रकला और मूर्तिकला का संग्रह।",
+      "kn": "ಹಸಿರು ಆವರಣದ ಪಾರಂಪರಿಕ ಭವನದಲ್ಲಿರುವ ಆಧುನಿಕ ಭಾರತೀಯ ಚಿತ್ರಕಲೆ ಮತ್ತು ಶಿಲ್ಪಕಲೆಯ ಸಂಗ್ರಹ."
+    },
+    "lat": 12.9893,
+    "lon": 77.5882,
+    "nearest_stop_id": "4N536LNq",
+    "nearest_stop_name": "High Ground Police Station",
+    "stop_distance_m": 62,
+    "source_url": "https://ngmaindia.gov.in/ngma-bengaluru.asp",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "bangalore-palace",
+    "category": "heritage",
+    "name": {
+      "en": "Bangalore Palace",
+      "hi": "बेंगलुरु पैलेस",
+      "kn": "ಬೆಂಗಳೂರು ಅರಮನೆ"
+    },
+    "entrance_label": {
+      "en": "Palace Cross Road Main Visitor Gate",
+      "hi": "पैलेस क्रॉस रोड मुख्य दर्शक द्वार",
+      "kn": "ಪ್ಯಾಲೇಸ್ ಕ್ರಾಸ್ ರಸ್ತೆ ಮುಖ್ಯ ಸಂದರ್ಶಕರ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "1887 Tudor-style royal residence with fortified towers, carved wood interiors, and historic Wadiyar memorabilia.",
+      "hi": "ट्यूडर शैली की मीनारों, लकड़ी की नक्काशी और वोडेयार राजवंश की ऐतिहासिक धरोहर वाला 1887 का राजमहल।",
+      "kn": "ಟ್ಯೂಡರ್ ಶೈಲಿಯ ಗೋಪುರಗಳು, ಮರದ ಕೆತ್ತನೆ ಮತ್ತು ಒಡೆಯರ್ ರಾಜಮನೆತನದ ಇತಿಹಾಸವನ್ನು ಸಾರುವ 1887ರ ಅರಮನೆ."
+    },
+    "lat": 12.9988,
+    "lon": 77.5921,
+    "nearest_stop_id": "ijof5yTr",
+    "nearest_stop_name": "Jayamahal",
+    "stop_distance_m": 337,
+    "source_url": "https://en.wikipedia.org/wiki/Bangalore_Palace",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "bull-temple",
+    "category": "temple",
+    "name": {
+      "en": "Bull Temple (Dodda Basavana Gudi)",
+      "hi": "बुल टेंपल (डोड्डा बसवन गुडी)",
+      "kn": "ದೊಡ್ಡ ಬಸವನ ಗುಡಿ (ಬುಲ್ ಟೆಂಪಲ್)"
+    },
+    "entrance_label": {
+      "en": "Bull Temple Road Main Entrance (Basavanagudi)",
+      "hi": "बुल टेंपल रोड मुख्य प्रवेश द्वार (बसवनगुडी)",
+      "kn": "ಬುಲ್ ಟೆಂಪಲ್ ರಸ್ತೆ ಮುಖ್ಯ ದ್ವಾರ (ಬಸವನಗುಡಿ)"
+    },
+    "description": {
+      "en": "16th-century Kempegowda-era shrine housing a giant monolithic granite Nandi statue at the heart of Basavanagudi.",
+      "hi": "बसवनगुडी में स्थित 16वीं सदी का मंदिर जहाँ विशाल एकाश्म ग्रेनाइट नंदी की प्रतिमा विराजमान है।",
+      "kn": "ಬಸವನಗುಡಿಯಲ್ಲಿರುವ 16ನೇ ಶತಮಾನದ ಕೆಂಪೇಗೌಡರ ಕಾಲದ ದೇವಾಲಯ ಮತ್ತು ಬೃಹತ್ ಏಕಶಿಲಾ ನಂದಿ ವಿಗ್ರಹ."
+    },
+    "lat": 12.9419,
+    "lon": 77.5681,
+    "nearest_stop_id": "U1G5Eynh",
+    "nearest_stop_name": "Hanumanthanagara Ward Office",
+    "stop_distance_m": 280,
+    "source_url": "https://en.wikipedia.org/wiki/Bull_Temple,_Bangalore",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "iskcon-rajajinagar",
+    "category": "temple",
+    "name": {
+      "en": "ISKCON Sri Radha Krishna Temple",
+      "hi": "इस्कॉन श्री राधा कृष्ण मंदिर (राजाजीनगर)",
+      "kn": "ಇಸ್ಕಾನ್ ಶ್ರೀ ರಾಧಾ ಕೃಷ್ಣ ದೇವಸ್ಥಾನ (ರಾಜಾಜಿನಗರ)"
+    },
+    "entrance_label": {
+      "en": "Hare Krishna Hill Main Entrance (Chord Road)",
+      "hi": "हरे कृष्ण हिल मुख्य द्वार (कॉर्ड रोड)",
+      "kn": "ಹರೇ ಕೃಷ್ಣ ಹಿಲ್ ಮುಖ್ಯ ದ್ವಾರ (ಕಾರ್ಡ್ ರಸ್ತೆ)"
+    },
+    "description": {
+      "en": "Hilltop cultural temple complex blending traditional Dravidian architecture with glass domes and panoramic city views.",
+      "hi": "पारंपरिक द्रविड़ स्थापत्य और कांच के गुंबदों वाला पहाड़ी पर स्थित भव्य सांस्कृतिक मंदिर परिसर।",
+      "kn": "ಸಾಂಪ್ರದಾಯಿಕ ದ್ರಾವಿಡ ಶೈಲಿ ಮತ್ತು ಗಾಜಿನ ಗೋಪುರಗಳನ್ನು ಹೊಂದಿರುವ ಬೆಟ್ಟದ ಮೇಲಿನ ಸಾಂಸ್ಕೃತಿಕ ದೇವಾಲಯ."
+    },
+    "lat": 13.0098,
+    "lon": 77.5511,
+    "nearest_stop_id": "lAkmxLEO",
+    "nearest_stop_name": "Iskcon Temple",
+    "stop_distance_m": 200,
+    "source_url": "https://www.iskconbangalore.org/",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "hal-aerospace-museum",
+    "category": "museum",
+    "name": {
+      "en": "HAL Heritage Centre & Aerospace Museum",
+      "hi": "एचएएल हेरिटेज सेंटर और एयरोस्पेस संग्रहालय",
+      "kn": "ಎಚ್‌ಎಎಲ್ ಪರಂಪರೆ ಕೇಂದ್ರ ಮತ್ತು ಏರೋಸ್ಪೇಸ್ ವಸ್ತುಸಂಗ್ರಹಾಲಯ"
+    },
+    "entrance_label": {
+      "en": "HAL Old Airport Road Main Gate (Marathahalli)",
+      "hi": "एचएएल ओल्ड एयरपोर्ट रोड मुख्य द्वार (मराठाहल्ली)",
+      "kn": "ಎಚ್‌ಎಎಲ್ ಹಳೆ ವಿಮಾನ ನಿಲ್ದಾಣ ರಸ್ತೆ ಮುಖ್ಯ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "India's first aerospace museum displaying vintage fighter aircraft, helicopters, and aviation history along Old Airport Road.",
+      "hi": "ओल्ड एयरपोर्ट रोड पर पुराने लड़ाकू विमानों, हेलीकॉप्टरों और विमानन इतिहास को दर्शाता भारत का पहला एयरोस्पेस संग्रहालय।",
+      "kn": "ಹಳೆಯ ಯುದ್ಧ ವಿಮಾನಗಳು, ಹೆಲಿಕಾಪ್ಟರ್‌ಗಳು ಮತ್ತು ವಿಮಾನಯಾನ ಇತಿಹಾಸವನ್ನು ಪ್ರದರ್ಶಿಸುವ ಭಾರತದ ಮೊದಲ ಏರೋಸ್ಪೇಸ್ ಸಂಗ್ರಹಾಲಯ."
+    },
+    "lat": 12.9547,
+    "lon": 77.6808,
+    "nearest_stop_id": "C9hY6twc",
+    "nearest_stop_name": "Ramesh Nagara Cross",
+    "stop_distance_m": 88,
+    "source_url": "https://hal-india.co.in/",
+    "verified_date": "2026-12-13"
+  },
+  {
+    "id": "bannerghatta-zoo",
+    "category": "park",
+    "name": {
+      "en": "Bannerghatta Biological Park",
+      "hi": "बन्नेरघट्टा बायोलॉजिकल पार्क",
+      "kn": "ಬನ್ನೇರುಘಟ್ಟ ಜೈವಿಕ ಉದ್ಯಾನವನ"
+    },
+    "entrance_label": {
+      "en": "Bannerghatta National Park Main Visitor Gate",
+      "hi": "बन्नेरघट्टा राष्ट्रीय उद्यान मुख्य दर्शक द्वार",
+      "kn": "ಬನ್ನೇರುಘಟ್ಟ ರಾಷ್ಟ್ರೀಯ ಉದ್ಯಾನವನ ಮುಖ್ಯ ದ್ವಾರ"
+    },
+    "description": {
+      "en": "Wildlife reserve on Bengaluru's southern edge known for its butterfly park, zoo enclosures, and forest safari.",
+      "hi": "बेंगलुरु के दक्षिणी छोर पर तितली उद्यान, चिड़ियाघर और वन सफारी के लिए प्रसिद्ध वन्यजीव अभयारण्य।",
+      "kn": "ಬೆಂಗಳೂರಿನ ದಕ್ಷಿಣ ಭಾಗದಲ್ಲಿರುವ ಚಿಟ್ಟೆ ಉದ್ಯಾನ, ಮೃಗಾಲಯ ಮತ್ತು ಅರಣ್ಯ ಸಫಾರಿಗೆ ಹೆಸರಾದ ವನ್ಯಜೀವಿ ಧಾಮ."
+    },
+    "lat": 12.8007,
+    "lon": 77.5774,
+    "nearest_stop_id": "4MhPZaH4",
+    "nearest_stop_name": "Bannerughatta National Park",
+    "stop_distance_m": 26,
+    "source_url": "https://bannerghattabiologicalpark.org/",
+    "verified_date": "2026-12-13"
+  }
+]

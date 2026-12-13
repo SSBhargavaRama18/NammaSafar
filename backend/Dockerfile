@@ -10,6 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY data/gtfs/ATTRIBUTION.md ./data/gtfs/ATTRIBUTION.md
+COPY data/attractions ./data/attractions
 
 RUN mkdir -p /app/backend/data/gtfs
 

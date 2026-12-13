@@ -10,6 +10,38 @@ export type UserLocationPoint = {
   accuracy: number | null;
 };
 
+export type AttractionCategory = 'park' | 'museum' | 'heritage' | 'science' | 'temple';
+
+export type AttractionItem = {
+  id: string;
+  category: AttractionCategory;
+  name: Record<'en' | 'hi' | 'kn', string>;
+  entrance_label: Record<'en' | 'hi' | 'kn', string>;
+  description: Record<'en' | 'hi' | 'kn', string>;
+  lat: number;
+  lon: number;
+  nearest_stop_id: string;
+  nearest_stop_name: string;
+  stop_distance_m: number;
+  distance_m: number;
+  distance_type: 'straight-line';
+  source_url: string;
+  verified_date: string;
+};
+
+export type NearbyAttractionsResponse = {
+  center: {
+    lat: number;
+    lon: number;
+    stop_id?: string | null;
+    stop_name?: string | null;
+  };
+  radius_m: number;
+  distance_type: 'straight-line';
+  count: number;
+  attractions: AttractionItem[];
+};
+
 export type DirectRouteHint = {
   bus_number: string;
   headsign?: string | null;

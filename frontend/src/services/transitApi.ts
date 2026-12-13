@@ -1,4 +1,11 @@
-import { HealthResponse, RouteGeometryResponse, RouteOption, StopCandidate, ViaStopInput } from '../types/transit';
+import {
+  HealthResponse,
+  NearbyAttractionsResponse,
+  RouteGeometryResponse,
+  RouteOption,
+  StopCandidate,
+  ViaStopInput,
+} from '../types/transit';
 import {
   ParsedRouteApiOutcome,
   parseRouteApiPayload,
@@ -170,4 +177,39 @@ export async function fetchRouteGeometry(
     throw new Error(`Route geometry request failed (${res.status})`);
   }
   return (await res.json()) as RouteGeometryResponse;
+}
+
+export type FetchNearbyAttractionsParams = {
+  lat?: number | null;
+  lon?: number | null;
+  stopId?: string | null;
+  radiusM?: number;
+  limit?: number;
+  signal?: AbortSignal;
+};
+
+export async function fetchNearbyAttractions(
+  params: FetchNearbyAttractionsParams,
+): Promise<NearbyAttractionsResponse> {
+  const qs = new URLSearchParams();
+  if (params.lat != null && params.lon != null) {
+    qs.set('lat', String(params.lat));
+    qs.set('lon', String(params.lon));
+  }
+  if (params.stopId) {
+    qs.set('stop_id', params.stopId);
+  }
+  if (params.radiusM != null) {
+    qs.set('radius_m', String(params.radiusM));
+  }
+  if (params.limit != null) {
+    qs.set('limit', String(params.limit));
+  }
+  const res = await fetch(`/api/attractions/nearby?${qs.toString()}`, {
+    signal: params.signal,
+  });
+  if (!res.ok) {
+    throw new Error(`Nearby attractions request failed (${res.status})`);
+  }
+  return (await res.json()) as NearbyAttractionsResponse;
 }

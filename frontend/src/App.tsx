@@ -39,6 +39,8 @@ import {
   formatDateForKannadaSpeech,
   getSpeechConstructor,
   isStandaloneViaCommand,
+  looksLikeRouteSentence,
+  normalizeSpokenPlaceName,
   parseRouteApiPayload,
   PlannerApiError,
 } from './services/speechEngine';
@@ -100,6 +102,8 @@ export {
   findBrowserVoice,
   formatBusNumberForKannadaSpeech,
   formatDateForKannadaSpeech,
+  looksLikeRouteSentence,
+  normalizeSpokenPlaceName,
   parseRouteApiPayload,
   PlannerApiError,
 };
@@ -196,10 +200,23 @@ export default function App() {
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [transcript, setTranscript] = useState('');
+  const [dictationText, setDictationText] = useState('');
   const [status, setStatus] = useState('Ready when you are');
   const [error, setError] = useState('');
   const [confirmText, setConfirmText] = useState('');
   const [pendingConfirm, setPendingConfirm] = useState<'plan' | 'recovery' | null>(null);
+  const [speechConfirm, setSpeechConfirm] = useState<{
+    source: 'mic' | 'dictation';
+    origin: string;
+    viaStops: string[];
+    destination: string;
+    mode: 'plan' | 'recovery';
+    promptText: string;
+  } | null>(null);
+  const desktopDictationInputRef = useRef<HTMLInputElement | null>(null);
+  const mobileDictationInputRef = useRef<HTMLInputElement | null>(null);
+  const dictationDebounceRef = useRef<number | null>(null);
+  const fieldInterceptTimerRef = useRef<number | null>(null);
   const [hindiChoice, setHindiChoice] = useState<{
     field: 'origin' | 'destination' | 'single';
     heardPhrase: string;
@@ -691,6 +708,12 @@ export default function App() {
       destAbortRef.current?.abort();
       viaAbortRef.current?.abort();
       geometryAbortRef.current?.abort();
+      if (dictationDebounceRef.current !== null) {
+        window.clearTimeout(dictationDebounceRef.current);
+      }
+      if (fieldInterceptTimerRef.current !== null) {
+        window.clearTimeout(fieldInterceptTimerRef.current);
+      }
       stopGpsWatch(true);
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
@@ -723,7 +746,7 @@ export default function App() {
     onSuccess: (items: StopCandidate[]) => void,
   ) {
     const trimmed = query.trim();
-    if (!trimmed) {
+    if (!trimmed || looksLikeRouteSentence(trimmed)) {
       abortRef.current?.abort();
       seqRef.current += 1;
       onSuccess([]);
@@ -878,6 +901,7 @@ export default function App() {
     setError('');
     setConfirmText('');
     setPendingConfirm(null);
+    setSpeechConfirm(null);
     setHindiChoice(null);
     setNotice('');
     setScheduleNote('');
@@ -892,27 +916,62 @@ export default function App() {
     setGeometryStatus('idle');
     setLoading(true);
 
+    let resolvedOriginInput = nextOrigin;
+    let resolvedDestInput = nextDestination;
+    let resolvedOriginIdInput = nextOriginStopId;
+    let resolvedDestIdInput = nextDestStopId;
+    let resolvedViaInput = nextViaStops;
+
+    if (!isRecovery) {
+      const sentenceSource =
+        looksLikeRouteSentence(nextOrigin)
+          ? nextOrigin
+          : looksLikeRouteSentence(nextDestination)
+            ? nextDestination
+            : null;
+      if (sentenceSource) {
+        const parsedSentence = extractPlacesFromTranscript(sentenceSource);
+        if (parsedSentence) {
+          resolvedOriginInput = parsedSentence.origin;
+          resolvedDestInput = parsedSentence.destination;
+          resolvedOriginIdInput = null;
+          resolvedDestIdInput = null;
+          resolvedViaInput = (parsedSentence.viaStops || []).slice(0, 3).map((v) => ({
+            stop: v.stop,
+            stop_id: null,
+            stay_minutes: v.stayMinutes,
+          }));
+          setOrigin(resolvedOriginInput);
+          setOriginStopId(null);
+          setDestination(resolvedDestInput);
+          setDestinationStopId(null);
+          viaStopsRef.current = resolvedViaInput;
+          setViaStops(resolvedViaInput);
+        }
+      }
+    }
+
     const activeViaList = isRecovery
       ? []
-      : nextViaStops.filter((v) => v.stop.trim() || v.stop_id);
+      : resolvedViaInput.filter((v) => v.stop.trim() || v.stop_id);
 
     try {
       const outcome =
         activeViaList.length > 0
           ? await fetchPlanMulti({
-              origin: nextOrigin,
-              originStopId: nextOriginStopId,
+              origin: resolvedOriginInput,
+              originStopId: resolvedOriginIdInput,
               viaStops: activeViaList,
-              destination: nextDestination,
-              destinationStopId: nextDestStopId,
+              destination: resolvedDestInput,
+              destinationStopId: resolvedDestIdInput,
               serviceDate: nextServiceDate,
               departureTime: nextDepartureTime,
             })
           : await fetchPlanOrRecover({
-              origin: nextOrigin,
-              originStopId: nextOriginStopId,
-              destination: nextDestination,
-              destinationStopId: nextDestStopId,
+              origin: resolvedOriginInput,
+              originStopId: resolvedOriginIdInput,
+              destination: resolvedDestInput,
+              destinationStopId: resolvedDestIdInput,
               serviceDate: nextServiceDate,
               departureTime: nextDepartureTime,
               isRecovery,
@@ -1119,6 +1178,7 @@ export default function App() {
     alternatives?: SpeechRecognitionResultLike[],
     targetOverride?: 'full' | 'origin' | 'destination' | 'via',
     viaIdxOverride?: number | null,
+    inputSource: 'mic' | 'dictation' | 'shortcut' = 'mic',
   ) {
     const cleaned = text.trim();
     const targetMode = targetOverride || voiceTargetRef.current;
@@ -1128,6 +1188,8 @@ export default function App() {
     setVoiceTarget('full');
     setListeningViaIdx(null);
     setTranscript(cleaned);
+    setSpeechConfirm(null);
+    setPendingConfirm(null);
     setHindiChoice(null);
     setError('');
     if (!cleaned) {
@@ -1346,22 +1408,14 @@ export default function App() {
       setOriginStopId(null);
       setDestination(found.destination);
       setDestinationStopId(null);
+      setOriginSuggestions([]);
+      setDestSuggestions([]);
+      setOriginFocused(false);
+      setDestFocused(false);
       setAmbiguousOrigin([]);
       setAmbiguousDest([]);
       setAmbiguousVia({});
-      if (confidence < 0.55) {
-        setPendingConfirm('plan');
-        const viaConfirm =
-          nextViaList.length > 0 ? ` via ${nextViaList.map((v) => v.stop).join(', ')}` : '';
-        const confirmMsg =
-          language === 'hi-IN'
-            ? `मैंने ${found.origin} से ${found.destination}${nextViaList.length ? ` (${nextViaList.map((v) => v.stop).join(', ')} होकर)` : ''} सुना। क्या यह सही है?`
-            : language === 'kn-IN'
-              ? `ನಾನು ${found.origin} ನಿಂದ ${found.destination}${nextViaList.length ? ` (${nextViaList.map((v) => v.stop).join(', ')} ಮೂಲಕ)` : ''} ಎಂದು ಕೇಳಿಸಿಕೊಂಡೆ. ಇದು ಸರಿಯೇ?`
-              : `I heard ${found.origin} to ${found.destination}${viaConfirm}. Is that correct?`;
-        setConfirmText(confirmMsg);
-        speak(confirmMsg, language, voiceEnabled);
-      } else {
+      if (inputSource === 'shortcut') {
         await findRoute(
           found.origin,
           found.destination,
@@ -1372,6 +1426,33 @@ export default function App() {
           departureTime,
           nextViaList,
         );
+      } else {
+        const promptText =
+          language === 'hi-IN'
+            ? 'क्या यह सही है?'
+            : language === 'kn-IN'
+              ? 'ಇದು ಸರಿಯೇ?'
+              : 'Is this right?';
+        const viaNames = nextViaList.map((v) => v.stop);
+        const viaConfirm = viaNames.length > 0 ? ` via ${viaNames.join(', ')}` : '';
+        const confirmMsg =
+          language === 'hi-IN'
+            ? `मैंने ${found.origin} से ${found.destination}${viaNames.length ? ` (${viaNames.join(', ')} होकर)` : ''} सुना। क्या यह सही है?`
+            : language === 'kn-IN'
+              ? `ನಾನು ${found.origin} ನಿಂದ ${found.destination}${viaNames.length ? ` (${viaNames.join(', ')} ಮೂಲಕ)` : ''} ಎಂದು ಕೇಳಿಸಿಕೊಂಡೆ. ಇದು ಸರಿಯೇ?`
+              : `From ${found.origin} to ${found.destination}${viaConfirm}. Is this right?`;
+        setPendingConfirm('plan');
+        setConfirmText(confirmMsg);
+        setSpeechConfirm({
+          source: inputSource === 'dictation' ? 'dictation' : 'mic',
+          origin: found.origin,
+          viaStops: viaNames,
+          destination: found.destination,
+          mode: 'plan',
+          promptText,
+        });
+        setStatus('Confirm detected stops');
+        speak(confirmMsg, language, voiceEnabled);
       }
       return;
     }
@@ -1509,33 +1590,45 @@ export default function App() {
       setVoiceTarget('full');
       setListeningViaIdx(null);
       setError(
-        'Voice input is not supported in this browser. Open NammaSafar in the latest Google Chrome, or type your locations below.',
+        'Built-in browser SpeechRecognition is unavailable here. Use the Wispr Flow / dictation box above (focused for you) or Google Chrome.',
       );
+      window.setTimeout(() => {
+        const refToFocus = isMobileViewport ? mobileDictationInputRef.current : desktopDictationInputRef.current;
+        refToFocus?.focus();
+      }, 20);
       return;
     }
     try {
       const recognition = new SpeechRecognition();
-      let gotResult = false;
+      let gotFinalResult = false;
       let hadError = false;
+      let latestSnapshot: {
+        rawPrimary: string;
+        finalConfidence: number;
+        alternatives: SpeechRecognitionResultLike[];
+      } | null = null;
+
       recognition.lang = language;
       recognition.continuous = false;
-      recognition.interimResults = false;
+      recognition.interimResults = true;
       recognition.maxAlternatives = 5;
       recognition.onresult = (event) => {
         if (sessionSeq !== recognitionSessionSeqRef.current) return;
-        gotResult = true;
-        // Combine multi-chunk results faithfully while preserving all alternatives from result segments.
         const combinedPrimaryParts: string[] = [];
         let confSum = 0;
         let confCount = 0;
+        let allFinal = event.results.length > 0;
         const altBuckets: string[][] = [];
         for (let r = 0; r < event.results.length; r += 1) {
           const resList = event.results[r];
           if (!resList || resList.length === 0) continue;
+          if (resList.isFinal === false) {
+            allFinal = false;
+          }
           const p0 = resList[0];
           if (p0?.transcript) {
             combinedPrimaryParts.push(p0.transcript.trim());
-            if (typeof p0.confidence === 'number') {
+            if (typeof p0.confidence === 'number' && p0.confidence > 0) {
               confSum += p0.confidence;
               confCount += 1;
             }
@@ -1548,6 +1641,7 @@ export default function App() {
           }
         }
         const rawPrimary = combinedPrimaryParts.join(' ').trim();
+        if (!rawPrimary) return;
         const alternatives: SpeechRecognitionResultLike[] = altBuckets
           .map((parts, idx) => ({
             transcript: parts.join(' ').trim(),
@@ -1555,20 +1649,48 @@ export default function App() {
           }))
           .filter((item) => Boolean(item.transcript));
         const finalConfidence = confCount > 0 ? confSum / confCount : 1;
-        void handleTranscript(rawPrimary, finalConfidence, alternatives, targetMode, viaIdx);
+        latestSnapshot = { rawPrimary, finalConfidence, alternatives };
+        setTranscript(rawPrimary);
+
+        if (allFinal) {
+          gotFinalResult = true;
+          void handleTranscript(rawPrimary, finalConfidence, alternatives, targetMode, viaIdx, 'mic');
+        }
       };
       recognition.onerror = (event) => {
         if (sessionSeq !== recognitionSessionSeqRef.current) return;
+        if (event.error === 'aborted' && latestSnapshot?.rawPrimary) {
+          gotFinalResult = true;
+          setListening(false);
+          if (recognitionRef.current === recognition) {
+            recognitionRef.current = null;
+          }
+          void handleTranscript(
+            latestSnapshot.rawPrimary,
+            latestSnapshot.finalConfidence,
+            latestSnapshot.alternatives,
+            targetMode,
+            viaIdx,
+            'mic',
+          );
+          return;
+        }
         hadError = true;
         voiceTargetRef.current = 'full';
         viaVoiceIndexRef.current = null;
         setVoiceTarget('full');
         setListeningViaIdx(null);
         const messages: Record<string, string> = {
-          'not-allowed': 'Microphone permission is blocked. Allow microphone access in your browser settings.',
+          'not-allowed':
+            'Microphone permission is blocked. Allow mic access in browser settings, or dictate in the Wispr Flow box above.',
+          'service-not-allowed':
+            'This browser blocked built-in Web Speech. Use Wispr Flow (or type your sentence) in the dictation box above.',
           'no-speech': currentLanguage.retry,
-          'audio-capture': 'No microphone was found. Check your microphone and try again.',
-          network: 'Speech recognition needs a network connection in this browser. You can type your locations instead.',
+          'audio-capture':
+            'No microphone was found for Web Speech. Check your mic or dictate in the Wispr Flow box above.',
+          network:
+            'Browser SpeechRecognition could not reach its speech service (common on Edge/offline). Use the Wispr Flow / dictation box above — it is focused for you.',
+          aborted: currentLanguage.retry,
         };
         setError(messages[event.error] || currentLanguage.retry);
         setListening(false);
@@ -1576,6 +1698,12 @@ export default function App() {
           recognitionRef.current = null;
         }
         setStatus('Voice input unavailable');
+        if (event.error === 'network' || event.error === 'service-not-allowed' || event.error === 'not-allowed') {
+          window.setTimeout(() => {
+            const refToFocus = isMobileViewport ? mobileDictationInputRef.current : desktopDictationInputRef.current;
+            refToFocus?.focus();
+          }, 20);
+        }
       };
       recognition.onend = () => {
         if (sessionSeq !== recognitionSessionSeqRef.current) return;
@@ -1583,7 +1711,19 @@ export default function App() {
           recognitionRef.current = null;
         }
         setListening(false);
-        if (!gotResult && !hadError) {
+        if (!gotFinalResult && latestSnapshot?.rawPrimary) {
+          gotFinalResult = true;
+          void handleTranscript(
+            latestSnapshot.rawPrimary,
+            latestSnapshot.finalConfidence,
+            latestSnapshot.alternatives,
+            targetMode,
+            viaIdx,
+            'mic',
+          );
+          return;
+        }
+        if (!gotFinalResult && !hadError) {
           voiceTargetRef.current = 'full';
           viaVoiceIndexRef.current = null;
           setVoiceTarget('full');
@@ -1612,12 +1752,24 @@ export default function App() {
       viaVoiceIndexRef.current = null;
       setVoiceTarget('full');
       setListeningViaIdx(null);
-      setError('Could not start the microphone. Please check browser permission and try again.');
+      setError('Could not start the microphone. Allow browser mic permission or use the Wispr Flow dictation box above.');
       setListening(false);
     }
   }
 
   function stopListening() {
+    const active = recognitionRef.current;
+    if (active) {
+      // Call stop() while keeping onresult/onend intact so any interim spoken words finalize and parse cleanly.
+      setListening(false);
+      setStatus('Finishing speech…');
+      try {
+        active.stop();
+        return;
+      } catch {
+        // Fall through to full teardown if stop() throws.
+      }
+    }
     terminateActiveRecognition();
     voiceTargetRef.current = 'full';
     viaVoiceIndexRef.current = null;
@@ -2098,12 +2250,14 @@ export default function App() {
     setError('');
     setConfirmText('');
     setPendingConfirm(null);
+    setSpeechConfirm(null);
     setHindiChoice(null);
     setVoiceBackendNote('');
     setNotice('');
     setScheduleNote('');
     setRecoveryMode(false);
     setTranscript('');
+    setDictationText('');
     departureTimeDirtyRef.current = false;
     setServiceDate(getBengaluruTodayIso());
     setDepartureTime(getBengaluruCurrentHHMM());
@@ -2127,7 +2281,135 @@ export default function App() {
       }
       return;
     }
-    void handleTranscript(sc.text[language], 1);
+    void handleTranscript(sc.text[language], 1, undefined, 'full', null, 'shortcut');
+  }
+
+  function handleDictationChange(val: string) {
+    setDictationText(val);
+    if (dictationDebounceRef.current !== null) {
+      window.clearTimeout(dictationDebounceRef.current);
+      dictationDebounceRef.current = null;
+    }
+    const trimmed = val.trim();
+    if (!trimmed) return;
+    dictationDebounceRef.current = window.setTimeout(() => {
+      dictationDebounceRef.current = null;
+      const isRecoveryPhrase = /(missed my stop|missed the stop|wrong bus|wrong stop|ಮಿಸ್|ತಪ್ಪು ಬಸ್|ಸ್ಟಾಪ್ ಮಿಸ್|स्टॉप छूट|गलत बस)/i.test(
+        trimmed,
+      );
+      if (looksLikeRouteSentence(trimmed) || isStandaloneViaCommand(trimmed) || isRecoveryPhrase) {
+        void handleTranscript(trimmed, 1, undefined, 'full', null, 'dictation');
+      }
+    }, 650);
+  }
+
+  function handleDictationSubmit(overrideText?: string) {
+    if (dictationDebounceRef.current !== null) {
+      window.clearTimeout(dictationDebounceRef.current);
+      dictationDebounceRef.current = null;
+    }
+    const text = (overrideText ?? dictationText).trim();
+    if (!text) return;
+    void handleTranscript(text, 1, undefined, 'full', null, 'dictation');
+  }
+
+  function scheduleSentenceInterception(val: string, field: 'origin' | 'destination', immediate = false) {
+    if (fieldInterceptTimerRef.current !== null) {
+      window.clearTimeout(fieldInterceptTimerRef.current);
+      fieldInterceptTimerRef.current = null;
+    }
+    const trimmed = val.trim();
+    if (!trimmed || !looksLikeRouteSentence(trimmed)) return;
+    if (immediate) {
+      void handleTranscript(trimmed, 1, undefined, 'full', null, 'dictation');
+      return;
+    }
+    fieldInterceptTimerRef.current = window.setTimeout(() => {
+      fieldInterceptTimerRef.current = null;
+      const curVal = (field === 'origin' ? originStateRef.current.text : destStateRef.current.text).trim();
+      if (looksLikeRouteSentence(curVal)) {
+        void handleTranscript(curVal, 1, undefined, 'full', null, 'dictation');
+      }
+    }, 450);
+  }
+
+  function handleOriginFieldChange(val: string) {
+    setOrigin(val);
+    setOriginStopId(null);
+    setAmbiguousOrigin([]);
+    originStateRef.current = { text: val, stopId: null };
+    scheduleSentenceInterception(val, 'origin', false);
+  }
+
+  function handleDestFieldChange(val: string) {
+    setDestination(val);
+    setDestinationStopId(null);
+    setAmbiguousDest([]);
+    destStateRef.current = { text: val, stopId: null };
+    scheduleSentenceInterception(val, 'destination', false);
+  }
+
+  function handleFlushSentenceField(val: string, field: 'origin' | 'destination') {
+    if (looksLikeRouteSentence(val)) {
+      scheduleSentenceInterception(val, field, true);
+    } else if ((origin.trim() || originStopId) && (destination.trim() || destinationStopId)) {
+      void findRoute(origin, destination, recoveryMode, originStopId, destinationStopId);
+    }
+  }
+
+  function handleConfirmSpeechRoute() {
+    const mode = speechConfirm?.mode || pendingConfirm || 'plan';
+    setSpeechConfirm(null);
+    setPendingConfirm(null);
+    setConfirmText('');
+    if (mode === 'recovery') {
+      void findRoute(origin, destination, true, originStopId, destinationStopId);
+    } else {
+      void findRoute(origin, destination, false, originStopId, destinationStopId, serviceDate, departureTime, viaStopsRef.current);
+    }
+  }
+
+  function handleRepeatSpeechRoute() {
+    const src = speechConfirm?.source || 'mic';
+    stopAudioPlayback();
+    terminateActiveRecognition();
+    if (dictationDebounceRef.current !== null) {
+      window.clearTimeout(dictationDebounceRef.current);
+      dictationDebounceRef.current = null;
+    }
+    if (fieldInterceptTimerRef.current !== null) {
+      window.clearTimeout(fieldInterceptTimerRef.current);
+      fieldInterceptTimerRef.current = null;
+    }
+    setOrigin('');
+    setOriginStopId(null);
+    originStateRef.current = { text: '', stopId: null };
+    setDestination('');
+    setDestinationStopId(null);
+    destStateRef.current = { text: '', stopId: null };
+    setViaStops([]);
+    viaStopsRef.current = [];
+    setOriginSuggestions([]);
+    setDestSuggestions([]);
+    setViaSuggestions({});
+    setAmbiguousOrigin([]);
+    setAmbiguousDest([]);
+    setAmbiguousVia({});
+    setSpeechConfirm(null);
+    setPendingConfirm(null);
+    setConfirmText('');
+    setHindiChoice(null);
+    setTranscript('');
+    setError('');
+    if (src === 'dictation') {
+      setDictationText('');
+      window.setTimeout(() => {
+        const refToFocus = isMobileViewport ? mobileDictationInputRef.current : desktopDictationInputRef.current;
+        refToFocus?.focus();
+      }, 20);
+    } else {
+      startListening('full');
+    }
   }
 
   function handleChooseHeardHindiStop() {
@@ -2226,16 +2508,9 @@ export default function App() {
     destFocused,
     onOriginFocus: setOriginFocused,
     onDestFocus: setDestFocused,
-    onOriginChange: (v: string) => {
-      setOrigin(v);
-      setOriginStopId(null);
-      setAmbiguousOrigin([]);
-    },
-    onDestChange: (v: string) => {
-      setDestination(v);
-      setDestinationStopId(null);
-      setAmbiguousDest([]);
-    },
+    onOriginChange: handleOriginFieldChange,
+    onDestChange: handleDestFieldChange,
+    onFlushSentenceField: handleFlushSentenceField,
     originSuggestions,
     destSuggestions,
     onPickOriginSuggestion: (item: StopCandidate) => {
@@ -2354,6 +2629,13 @@ export default function App() {
       }
     },
     listeningViaIdx,
+    dictationText,
+    onDictationChange: handleDictationChange,
+    onDictationSubmit: handleDictationSubmit,
+    dictationInputRef: mobileDictationInputRef,
+    speechConfirm,
+    onConfirmSpeechRoute: handleConfirmSpeechRoute,
+    onRepeatSpeechRoute: handleRepeatSpeechRoute,
     lastBusWarning,
     onApplySafeLeaveBy: handleApplySafeLeaveBy,
     onOpenConductorCard: setConductorContext,
@@ -2503,10 +2785,12 @@ export default function App() {
                               value={origin}
                               onFocus={() => setOriginFocused(true)}
                               onBlur={() => window.setTimeout(() => setOriginFocused(false), 160)}
-                              onChange={(e) => {
-                                setOrigin(e.target.value);
-                                setOriginStopId(null);
-                                setAmbiguousOrigin([]);
+                              onChange={(e) => handleOriginFieldChange(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && origin.trim()) {
+                                  e.preventDefault();
+                                  handleFlushSentenceField(origin, 'origin');
+                                }
                               }}
                               placeholder="e.g. Majestic, Indiranagar, Banashankari"
                             />
@@ -2769,10 +3053,12 @@ export default function App() {
                               value={destination}
                               onFocus={() => setDestFocused(true)}
                               onBlur={() => window.setTimeout(() => setDestFocused(false), 160)}
-                              onChange={(e) => {
-                                setDestination(e.target.value);
-                                setDestinationStopId(null);
-                                setAmbiguousDest([]);
+                              onChange={(e) => handleDestFieldChange(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && destination.trim()) {
+                                  e.preventDefault();
+                                  handleFlushSentenceField(destination, 'destination');
+                                }
                               }}
                               placeholder="Where do you want to go?"
                             />
@@ -3007,6 +3293,13 @@ export default function App() {
                   spokenScript={currentSpokenSummary}
                   speechProgressIndex={speechProgressIndex}
                   transcript={transcript}
+                  dictationText={dictationText}
+                  onDictationChange={handleDictationChange}
+                  onDictationSubmit={handleDictationSubmit}
+                  dictationInputRef={desktopDictationInputRef}
+                  speechConfirm={speechConfirm}
+                  onConfirmSpeechRoute={handleConfirmSpeechRoute}
+                  onRepeatSpeechRoute={handleRepeatSpeechRoute}
                   confirmText={confirmText}
                   pendingConfirm={pendingConfirm}
                   onConfirmPending={() => {

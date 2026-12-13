@@ -9,6 +9,8 @@ import {
   extractViaStopPhrase,
   formatSpokenFare,
   isStandaloneViaCommand,
+  looksLikeRouteSentence,
+  normalizeSpokenPlaceName,
 } from '../src/services/speechEngine';
 import {
   formatDisplayTime,
@@ -623,4 +625,69 @@ test('multi-stop EN/HI/KN voice parsing, GPS alert copy, and conductor Kannada T
   ]);
   assert.equal(isStandaloneViaCommand('via Jayanagar for 1 hour'), true);
   assert.equal(isStandaloneViaCommand('Bellandur to Basavanagudi'), false);
+});
+
+test('free-speech natural language, Indian-English quirks, typo tolerance, and Wispr Flow sentence detection', () => {
+  // Exact multi-clause free-speech example with ASR typo ("basanangudi") and mid/end halt phrase
+  assert.deepEqual(
+    extractPlacesFromTranscript(
+      'I want to go to basanangudi to kengeri and in between I have to halt at jayanagar',
+    ),
+    {
+      origin: 'Basavanagudi',
+      destination: 'Kengeri',
+      viaStops: [{ stop: 'Jayanagar', stayMinutes: 30 }],
+    },
+  );
+
+  // End-positioned halt clause + ASR typos
+  assert.deepEqual(
+    extractPlacesFromTranscript('Majestic to Whitefield and halt at Indranagar'),
+    {
+      origin: 'Majestic',
+      destination: 'Whitefield',
+      viaStops: [{ stop: 'Indiranagar', stayMinutes: 30 }],
+    },
+  );
+  assert.deepEqual(
+    extractPlacesFromTranscript('Please take me from banashankri to electronicity, drop by koramangla for 45 mins'),
+    {
+      origin: 'Banashankari',
+      destination: 'Electronic City',
+      viaStops: [{ stop: 'Koramangala', stayMinutes: 45 }],
+    },
+  );
+
+  // Hindi & Kannada conversational free speech with mid/trailing stopovers
+  assert.deepEqual(
+    extractPlacesFromTranscript('मुझे बनशंकरी से केन्गेरी जाना है और बीच में जयनगर रुकना है'),
+    {
+      origin: 'बनशंकरी',
+      destination: 'केन्गेरी',
+      viaStops: [{ stop: 'जयनगर', stayMinutes: 30 }],
+    },
+  );
+  assert.deepEqual(
+    extractPlacesFromTranscript('ನನಗೆ ಬಸವನಗುಡಿಯಿಂದ ಕೆಂಗೇರಿಗೆ ಹೋಗಬೇಕು ಮತ್ತು ಮಧ್ಯದಲ್ಲಿ ಜಯನಗರ ನಿಲ್ಲಬೇಕು'),
+    {
+      origin: 'ಬಸವನಗುಡಿ',
+      destination: 'ಕೆಂಗೇರಿ',
+      viaStops: [{ stop: 'ಜಯನಗರ', stayMinutes: 30 }],
+    },
+  );
+
+  // Direct typo normalization helper
+  assert.equal(normalizeSpokenPlaceName('basanangudi'), 'Basavanagudi');
+  assert.equal(normalizeSpokenPlaceName('indranagar'), 'Indiranagar');
+  assert.equal(normalizeSpokenPlaceName('koramangla'), 'Koramangala');
+  assert.equal(normalizeSpokenPlaceName('banashankri'), 'Banashankari');
+  assert.equal(normalizeSpokenPlaceName('electronicity'), 'Electronic City');
+
+  // Wispr Flow & input-field sentence interception guard: true for route sentences, false for single stops
+  assert.equal(looksLikeRouteSentence('I want to go to basanangudi to kengeri and in between I have to halt at jayanagar'), true);
+  assert.equal(looksLikeRouteSentence('बनशंकरी से केन्गेरी जाना है'), true);
+  assert.equal(looksLikeRouteSentence('ಮೆಜೆಸ್ಟಿಕ್ನಿಂದ ಎಲೆಕ್ಟ್ರಾನಿಕ್ ಸಿಟಿಗೆ'), true);
+  assert.equal(looksLikeRouteSentence('Basavanagudi'), false);
+  assert.equal(looksLikeRouteSentence('Central Silk Board'), false);
+  assert.equal(looksLikeRouteSentence('Kempegowda Bus Station(Majestic/KBS)'), false);
 });

@@ -9,6 +9,7 @@ import {
   Mic,
   MicOff,
   Play,
+  RotateCcw,
   Sparkles,
   Square,
   Volume2,
@@ -41,6 +42,20 @@ interface AcousticCommandDeckProps {
   spokenScript: string;
   speechProgressIndex: number;
   transcript: string;
+  dictationText: string;
+  onDictationChange: (val: string) => void;
+  onDictationSubmit: (overrideText?: string) => void;
+  dictationInputRef?: React.RefObject<HTMLInputElement>;
+  speechConfirm?: {
+    source: 'mic' | 'dictation';
+    origin: string;
+    viaStops: string[];
+    destination: string;
+    mode: 'plan' | 'recovery';
+    promptText: string;
+  } | null;
+  onConfirmSpeechRoute?: () => void;
+  onRepeatSpeechRoute?: () => void;
   confirmText: string;
   pendingConfirm: 'plan' | 'recovery' | null;
   onConfirmPending: () => void;
@@ -75,6 +90,13 @@ export const AcousticCommandDeck: React.FC<AcousticCommandDeckProps> = ({
   spokenScript,
   speechProgressIndex,
   transcript,
+  dictationText,
+  onDictationChange,
+  onDictationSubmit,
+  dictationInputRef,
+  speechConfirm,
+  onConfirmSpeechRoute,
+  onRepeatSpeechRoute,
   confirmText,
   pendingConfirm,
   onConfirmPending,
@@ -340,8 +362,44 @@ export const AcousticCommandDeck: React.FC<AcousticCommandDeckProps> = ({
           </div>
         </div>
 
-        {/* Live Transcript, Low-Confidence Confirmation & Voice Errors */}
-        {(transcript || confirmText || voiceBackendNote || error) && (
+        {/* Wispr Flow / External Dictation Quick Input (Obsidian-styled) */}
+        <div className="deck-dictation-box">
+          <Sparkles size={14} color="#2DD4BF" style={{ flexShrink: 0 }} />
+          <input
+            ref={dictationInputRef}
+            type="text"
+            className="deck-dictation-input"
+            value={dictationText}
+            onChange={(e) => onDictationChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && dictationText.trim()) {
+                e.preventDefault();
+                onDictationSubmit(dictationText);
+              }
+            }}
+            placeholder={
+              language === 'hi-IN'
+                ? 'Wispr Flow से बोलें या पूरा वाक्य लिखें (जैसे “केन्गेरी से जयनगर होकर बनशंकरी”)...'
+                : language === 'kn-IN'
+                  ? 'Wispr Flow ಮೂಲಕ ಹೇಳಿ ಅಥವಾ ಪೂರ್ಣ ವಾಕ್ಯ ಬರೆಯಿರಿ...'
+                  : 'Dictate with Wispr Flow or type a full trip sentence...'
+            }
+            aria-label="Dictate with Wispr Flow or type a full trip sentence"
+          />
+          {dictationText.trim() && (
+            <button
+              type="button"
+              onClick={() => onDictationSubmit(dictationText)}
+              className="deck-confirm-btn"
+              style={{ marginLeft: 0, background: '#0F766E' }}
+            >
+              {language === 'hi-IN' ? 'समझें' : language === 'kn-IN' ? 'ಪರಿಶೀಲಿಸಿ' : 'Parse'}
+            </button>
+          )}
+        </div>
+
+        {/* Live Transcript, Post-Speech Confirmation & Voice Errors */}
+        {(transcript || speechConfirm || confirmText || voiceBackendNote || error) && (
           <div className="deck-feedback-strip">
             {transcript && (
               <div className="transcript deck-transcript-box">
@@ -350,7 +408,82 @@ export const AcousticCommandDeck: React.FC<AcousticCommandDeckProps> = ({
               </div>
             )}
 
-            {confirmText && (
+            {speechConfirm && onConfirmSpeechRoute && onRepeatSpeechRoute && (
+              <div className="deck-route-confirm-bar" data-testid="post-speech-confirm-bar">
+                <div className="deck-route-confirm-chips">
+                  {speechConfirm.origin && (
+                    <span className="deck-route-chip">
+                      <strong className="font-mono-code" style={{ fontSize: 10, color: '#2DD4BF' }}>
+                        {language === 'hi-IN' ? 'शुरू:' : language === 'kn-IN' ? 'ಪ್ರಾರಂಭ:' : 'From:'}
+                      </strong>
+                      <span>{speechConfirm.origin}</span>
+                    </span>
+                  )}
+                  {speechConfirm.viaStops.map((vName, vIdx) => (
+                    <React.Fragment key={`${vName}-${vIdx}`}>
+                      <ArrowRight size={12} color="rgba(255,255,255,0.55)" />
+                      <span className="deck-route-chip via">
+                        <strong className="font-mono-code" style={{ fontSize: 10, color: '#DDD6FE' }}>
+                          {language === 'hi-IN' ? 'वाया:' : language === 'kn-IN' ? 'ಮೂಲಕ:' : 'Via:'}
+                        </strong>
+                        <span>{vName}</span>
+                      </span>
+                    </React.Fragment>
+                  ))}
+                  <ArrowRight size={12} color="rgba(255,255,255,0.55)" />
+                  <span className="deck-route-chip">
+                    <strong className="font-mono-code" style={{ fontSize: 10, color: '#FDBA74' }}>
+                      {language === 'hi-IN' ? 'मंज़िल:' : language === 'kn-IN' ? 'ಗಮ್ಯ:' : 'To:'}
+                    </strong>
+                    <span>{speechConfirm.destination}</span>
+                  </span>
+                </div>
+
+                <div className="deck-route-confirm-actions">
+                  <span style={{ fontSize: 12, fontWeight: 600, color: '#E6FFFA' }}>
+                    {speechConfirm.promptText}
+                  </span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 7, marginLeft: 'auto' }}>
+                    <button
+                      type="button"
+                      onClick={onRepeatSpeechRoute}
+                      className="deck-confirm-btn"
+                      style={{
+                        marginLeft: 0,
+                        background: 'rgba(255,255,255,0.14)',
+                        border: '1px solid rgba(255,255,255,0.26)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                      }}
+                    >
+                      <RotateCcw size={11} />
+                      <span>
+                        {language === 'hi-IN' ? 'फिर से बोलें' : language === 'kn-IN' ? 'ಮತ್ತೆ ಹೇಳಿ' : 'Repeat Again'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onConfirmSpeechRoute}
+                      className="deck-confirm-btn"
+                      style={{
+                        marginLeft: 0,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                      }}
+                    >
+                      <CheckCircle2 size={12} />
+                      <span>
+                        {language === 'hi-IN' ? 'सही है · बस खोजें' : language === 'kn-IN' ? 'ಸರಿ · ಬಸ್ ಹುಡುಕಿ' : 'Correct · Find Bus'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {confirmText && !speechConfirm && (
               <div className="notice-box deck-confirm-box">
                 <CircleHelp size={16} color="#FBBF24" />
                 <span style={{ flex: 1 }}>{confirmText}</span>

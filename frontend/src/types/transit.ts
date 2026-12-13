@@ -367,7 +367,8 @@ export type AmbiguousDetail = {
 };
 
 export type SpeechRecognitionResultLike = { transcript: string; confidence?: number };
-export type SpeechRecognitionEventLike = { results: ArrayLike<ArrayLike<SpeechRecognitionResultLike>> };
+export type SpeechRecognitionResultListItemLike = ArrayLike<SpeechRecognitionResultLike> & { isFinal?: boolean };
+export type SpeechRecognitionEventLike = { results: ArrayLike<SpeechRecognitionResultListItemLike> };
 export type SpeechRecognitionLike = {
   lang: string;
   continuous: boolean;

@@ -1883,6 +1883,15 @@ F25,R_M3,,,
         )
         self.assertEqual(st_max, 422)
 
+    def test_asr_phonetic_typo_query_expansion(self) -> None:
+        from app.gtfs_common import expand_query_variants
+
+        self.assertIn("basavanagudi", expand_query_variants("basanangudi"))
+        self.assertIn("indiranagara", expand_query_variants("indranagar"))
+        self.assertIn("koramangala", expand_query_variants("koramangla"))
+        self.assertIn("banashankari", expand_query_variants("banashankri"))
+        self.assertIn("electronic city", expand_query_variants("electronicity"))
+
 
 if __name__ == "__main__":
     unittest.main()

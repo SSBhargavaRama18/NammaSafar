@@ -126,18 +126,67 @@ function cleanSpokenSegment(value: string) {
     .trim();
 }
 
-function stripLeadingOriginIntent(value: string) {
-  return value
-    .replace(/^(?:i want to go from|i need a bus from|take me from|bus from|go from|starting from|from|मैं|मुझे|मुझे तो|मैं तो|ನಾನು|ನನಗೆ)\s+/iu, '')
-    .trim();
+const ASR_STOP_TYPO_PHRASES: Array<[RegExp, string]> = [
+  [/\belectronicity\b|\belectronicty\b|\belectronic\s*cty\b/gi, 'Electronic City'],
+  [/\bbasanangudi\b|\bbasavangudi\b|\bbasvanagudi\b|\bbasavanaguddi\b/gi, 'Basavanagudi'],
+  [/\bindranagara?\b/gi, 'Indiranagar'],
+  [/\bkoramangla\b|\bkormangala\b|\bkormangla\b/gi, 'Koramangala'],
+  [/\bbanashankri\b|\bbanshankari\b|\bbanasankari\b/gi, 'Banashankari'],
+  [/\bjaynagar\b/gi, 'Jayanagar'],
+  [/\bkengery\b|\bkingery\b/gi, 'Kengeri'],
+  [/\bwhitfield\b|\bwhitefeld\b/gi, 'Whitefield'],
+  [/\bmarathalli\b|\bmarathali\b/gi, 'Marathahalli'],
+  [/\bmaleshwaram\b|\bmalleswaram\b/gi, 'Malleshwaram'],
+  [/\byelhanka\b/gi, 'Yelahanka'],
+  [/\byeshwantpur\b|\byeshwanthpur\b/gi, 'Yeshwanthpur'],
+  [/\bmadivala\b/gi, 'Madiwala'],
+  [/\bbellandur\b|\bbellendur\b/gi, 'Bellandur'],
+];
+
+export function normalizeSpokenPlaceName(raw: string): string {
+  let text = cleanSpokenSegment(raw);
+  if (!text) return '';
+  let hadTypoReplacement = false;
+  for (const [pattern, replacement] of ASR_STOP_TYPO_PHRASES) {
+    if (pattern.test(text)) {
+      pattern.lastIndex = 0;
+      text = text.replace(pattern, replacement);
+      hadTypoReplacement = true;
+    }
+  }
+  text = cleanSpokenSegment(text);
+  // Title-case all-lowercase Latin place phrases (e.g. "kengeri" -> "Kengeri") while preserving acronyms / Indic scripts.
+  if ((hadTypoReplacement || !/[A-Z]/.test(text)) && /[a-z]/.test(text)) {
+    text = text.replace(/\b([a-z])([a-z]*)/g, (_m, first: string, rest: string) => first.toUpperCase() + rest);
+  }
+  return text;
 }
 
-function stripTrailingHindiIntent(value: string): string {
+function stripLeadingOriginIntent(value: string) {
+  let cur = value.trim();
+  for (;;) {
+    const next = cur
+      .replace(
+        /^(?:hey|hi|hello|please|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|tell\s+me|can\s+you\s+tell\s+me|how\s+(?:do\s+i|can\s+i|to)\s+(?:go|get|travel|reach)|i(?:'d|\s+would)?\s+(?:like|want|need)\s+to\s+(?:go|travel|get|reach)|i\s+have\s+to\s+go|want\s+to\s+go|need\s+to\s+go|please\s+take\s+me|take\s+me|find(?:\s+me)?\s+(?:a\s+)?bus(?:\s+route)?|show(?:\s+me)?\s+(?:a\s+)?(?:bus|route)|bus\s+route|need\s+(?:a\s+)?bus|go|bus\s+from|starting\s+from|from|मैं|मुझे|मुझे\s+तो|मैं\s+तो|कृपया|बताइए|ನಾನು|ನನಗೆ|ನಾವು|ದಯವಿಟ್ಟು)\s+/iu,
+        '',
+      )
+      .trim();
+    if (next === cur) break;
+    cur = next;
+  }
+  // Indian-English phrasing: "I want to go to <Origin> to <Dest>" -> strip leading "to " before origin if another "to" exists.
+  if (/^to\s+.+?\s+(?:to|towards|till|until)\s+/iu.test(cur)) {
+    cur = cur.replace(/^to\s+/iu, '').trim();
+  }
+  return cur;
+}
+
+function stripTrailingIntentSuffix(value: string): string {
   let cur = cleanSpokenSegment(value);
   for (;;) {
     const next = cur
       .replace(
-        /(?:\s+(?:के\s+लिए\s+(?:बस|bus)|के\s+लिए|(?:बस|bus)\s+(?:बताइए|बताओ)|जाना\s+चाहता\s+हूँ|जाना\s+चाहता\s+हूं|जाना\s+चाहती\s+हूँ|जाना\s+चाहती\s+हूं|जाना\s+चाहते\s+हैं|जाना\s+है|जाना|पहुँचना\s+है|पहुंचना\s+है|चलना\s+है|तक|बस|please|jaana\s+hai|jana\s+hai|tak))+$/iu,
+        /(?:\s+(?:please|thanks|thank\s+you|bus\s+route|find\s+bus|route|bus|के\s+लिए\s+(?:बस|bus)|के\s+लिए|(?:बस|bus)\s+(?:बताइए|बताओ)|जाना\s+चाहता\s+हूँ|जाना\s+चाहता\s+हूं|जाना\s+चाहती\s+हूँ|जाना\s+चाहती\s+हूं|जाना\s+चाहते\s+हैं|जाना\s+है|जाना|पहुँचना\s+है|पहुंचना\s+है|चलना\s+है|तक|बस|jaana\s+hai|jana\s+hai|tak|ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಹೋಗ್ತೀನಿ|ಹೋಗುತ್ತೇನೆ|ಹೋಗೋಣ|ತಲುಪಬೇಕು|ಬಸ್\s+ಬೇಕು|ಬಸ್\s+ಯಾವುದು|ಬಸ್))+$/iu,
         '',
       )
       .trim();
@@ -145,6 +194,10 @@ function stripTrailingHindiIntent(value: string): string {
     cur = cleanSpokenSegment(next);
   }
   return cur;
+}
+
+function stripTrailingHindiIntent(value: string): string {
+  return stripTrailingIntentSuffix(value);
 }
 
 export type ParsedTranscriptViaStop = {
@@ -213,23 +266,27 @@ function parseStayDurationMinutes(raw: string): { cleanedStop: string; stayMinut
 
   const cleanedStop = cleanSpokenSegment(
     cleanSpokenSegment(text)
-      .replace(/(?:\s+(?:में|पर|के\s+लिए|तक|को|से))$/u, '')
-      .replace(/(?:\u200c?(?:ದಲ್ಲಿ|ಯಲ್ಲಿ|ಇನಲ್ಲಿ|ನಲ್ಲಿ|ಲ್ಲಿ|ಗೆ|ಕ್ಕೆ))$/u, '')
+      .replace(/(?:\s+(?:रुकना\s*है|ठहरना\s*है|रुक\s*कर|रुककर|ठहरकर|होकर|में|पर|के\s+लिए|तक|को|से|rukna\s+hai|hona\s+hai))+$/iu, '')
+      .replace(/(?:\s*(?:ನಿಲ್ಲಬೇಕು|ನಿಲ್ಲಬೇಕಾಗಿದೆ|ನಿಂತು|ಮೂಲಕ)|\u200c?(?:ದಲ್ಲಿ|ಯಲ್ಲಿ|ಇನಲ್ಲಿ|ನಲ್ಲಿ|ಲ್ಲಿ|ಗೆ|ಕ್ಕೆ))+$/u, '')
       .replace(/\s+(?:for|at|in)$/i, ''),
   );
 
   return {
-    cleanedStop,
+    cleanedStop: normalizeSpokenPlaceName(cleanedStop),
     stayMinutes: Math.max(5, Math.min(720, stayMinutes)),
   };
 }
 
 const EN_VIA_SEP_PATTERN =
-  '(?:via|vihar|viya|vaia|vyah|vaya|halt(?:\\s+at)?|halting\\s+at|stop(?:\\s+at)?|stopping\\s+at|with\\s+(?:a\\s+)?(?:stop|halt)\\s+at|break\\s+at)';
+  '(?:(?:in\\s+between(?:\\s+(?:i|we|you)\\s+(?:have\\s+to|want\\s+to|need\\s+to|must|should|will|would\\s+like\\s+to|need))?|(?:on|along)\\s+the\\s+way)\\s*(?:halt(?:ing)?\\s+at|stop(?:ping)?\\s+(?:at|by)|drop\\s+by|visit|via)?|via|vihar|viya|vaia|vyah|vaya|halt(?:ing)?\\s+at|stop(?:ping)?\\s+(?:at|by)|drop\\s+by|stay(?:ing)?\\s+at|break\\s+at|with\\s+(?:a\\s+)?(?:stop|halt|stopover)\\s+at)';
 
 function splitViaChunks(rawVia: string): ParsedTranscriptViaStop[] {
-  const parts = rawVia
-    .split(/\s*(?:,|;|\bthen\b|\band\b|\bvia\b|\bvihar\b|\bviya\b|\bvaia\b|\bvyah\b|\bvaya\b|\bhalt(?:\s+at)?\b|\bstop(?:\s+at)?\b|और|फिर|वाया|होकर|ಮತ್ತು|ನಂತರ|ಮೂಲಕ)\s*/iu)
+  const cleanedRaw = rawVia
+    .replace(/^(?:(?:i|we)\s+(?:have\s+to|want\s+to|need\s+to|will)\s+)?(?:halt(?:ing)?\s+at|stop(?:ping)?\s+(?:at|by)|drop\s+by|stay(?:ing)?\s+at|visit)\s+/iu, '')
+    .replace(/^(?:बीच\s*में|रास्ते\s*में|beech\s*mein|beech\s*me)\s+/iu, '')
+    .replace(/^(?:ಮಧ್ಯದಲ್ಲಿ|ಮಧ್ಯೆ|ದಾರಿಯಲ್ಲಿ|madhyadalli)\s+/iu, '');
+  const parts = cleanedRaw
+    .split(/\s*(?:,|;|\bthen\b|\band\b|\bvia\b|\bvihar\b|\bviya\b|\bvaia\b|\bvyah\b|\bvaya\b|\bhalt(?:\s+at)?\b|\bstop(?:\s+at)?\b|\bdrop\s+by\b|और|फिर|वाया|होकर|ಮತ್ತು|ನಂತರ|ಮೂಲಕ)\s*/iu)
     .map((p) => cleanSpokenSegment(p))
     .filter(Boolean)
     .slice(0, 3);
@@ -276,22 +333,55 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
   const cleaned = cleanSpokenSegment(transcript);
   if (!cleaned) return null;
 
+  const finalizePlaces = (
+    rawOrigin: string,
+    rawDestination: string,
+    viaStops?: ParsedTranscriptViaStop[],
+  ): ParsedTranscriptPlaces | null => {
+    const origin = normalizeSpokenPlaceName(rawOrigin);
+    const destination = normalizeSpokenPlaceName(rawDestination);
+    if (!origin || !destination) return null;
+    if (viaStops && viaStops.length > 0) {
+      return {
+        origin,
+        destination,
+        viaStops: viaStops.slice(0, 3).map((v) => ({
+          stop: normalizeSpokenPlaceName(v.stop),
+          stayMinutes: v.stayMinutes,
+        })).filter((v) => Boolean(v.stop)),
+      };
+    }
+    return { origin, destination };
+  };
+
   // Hindi / Hinglish in spoken order, supporting optional via/dwell:
-  // e.g. "केन्गेरी से जयनगर में 1 घंटा रुककर बनशंकरी जाना है" or "केन्गेरी से बनशंकरी, जयनगर होकर"
+  // e.g. "केन्गेरी से जयनगर में 1 घंटा रुककर बनशंकरी जाना है" or "बनशंकरी से केन्गेरी जाना है और बीच में जयनगर रुकना है"
   const hiCleaned = cleaned
-    .replace(/^(?:(?:मुझे|मैं|हमें|हमको|कृपया|प्लीज़|mujhe|main|mein|humein|please)\s+)+/iu, '')
+    .replace(/^(?:(?:मुझे|मैं|हमें|हमको|कृपया|प्लीज़|क्या\s+आप\s+बता\s+सकते\s+हैं|बताइए|mujhe|main|mein|humein|please)\s+)+/iu, '')
     .trim();
   const hiMatch = hiCleaned.match(/^(.+?)\s+(?:से|se)\s+(.+)$/iu);
   if (hiMatch) {
     const origin = cleanSpokenSegment(hiMatch[1]);
-    const rest = stripTrailingHindiIntent(hiMatch[2]);
+    let rest = cleanSpokenSegment(hiMatch[2]);
+    // Pattern 0: trailing clause like "... और बीच में जयनगर रुकना है" / "... aur beech mein jayanagar rukna hai"
+    const hiBetweenTrailing = rest.match(
+      /^(.+?)(?:,?\s*(?:और|फिर|aur|phir)?\s*(?:बीच\s*में|रास्ते\s*में|beech\s*mein|beech\s*me|raaste\s*mein))\s+(.+?)\s*(?:रुकना\s*है|रुक\s*कर|रुककर|ठहरना\s*है|ठहरकर|होकर|rukna\s+hai|hona\s+hai)?$/iu,
+    );
+    if (origin && hiBetweenTrailing) {
+      const destination = stripTrailingHindiIntent(hiBetweenTrailing[1]);
+      const viaStops = splitViaChunks(hiBetweenTrailing[2]);
+      if (destination && viaStops.length > 0) {
+        return finalizePlaces(origin, destination, viaStops);
+      }
+    }
+    rest = stripTrailingHindiIntent(rest);
     // Pattern 1: "<via + optional stay> होकर/रुककर <dest>" (supports multiple chained होकर hops)
     const hiInlineVia = rest.match(/^(.+?)\s+(?:होकर|रुककर|रुक\s*कर|ठहरकर)\s+(.+)$/iu);
     if (origin && hiInlineVia) {
       const viaStops = splitViaChunks(hiInlineVia[1]);
       const destination = stripTrailingHindiIntent(hiInlineVia[2]);
       if (destination && viaStops.length > 0) {
-        return { origin, destination, viaStops };
+        return finalizePlaces(origin, destination, viaStops);
       }
     }
     // Pattern 2: "<dest>, <via + optional stay> होकर/रुककर" or comma-separated 3rd-5th stops at end
@@ -300,43 +390,47 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
       const destination = stripTrailingHindiIntent(hiTrailingVia[1]);
       const viaStops = splitViaChunks(hiTrailingVia[2]);
       if (destination && viaStops.length > 0) {
-        return { origin, destination, viaStops };
+        return finalizePlaces(origin, destination, viaStops);
       }
     }
-    if (origin && rest) return { origin, destination: rest };
+    if (origin && rest) return finalizePlaces(origin, rest);
   }
 
-  // English / mixed script in spoken order: "(from) X to|towards|till Y (via|vihar|halt|stop at Z [for ...])"
-  const preparedEn = stripLeadingOriginIntent(cleaned)
-    .replace(/\s+(?:please|bus route|bus|route|jaana hai|jana hai|जाना है|जाना चाहता हूँ|जाना चाहता हूं|जाना चाहती हूँ|जाना चाहती हूं)$/iu, '')
-    .trim();
+  // English / mixed script in spoken order: "(from / to) X to|towards|till Y (and in between halt at / via / halt / stop at Z [for ...])"
+  const preparedEn = stripTrailingIntentSuffix(stripLeadingOriginIntent(cleaned));
 
-  // Pattern A: "X via|vihar|halt|stop at Z [for 1 hour] to Y"
+  // Pattern A: "X via|vihar|halt|stop at|in between ... Z [for 1 hour] to Y"
   const enViaBeforeTo = preparedEn.match(
     new RegExp(`^(.+?)\\s+${EN_VIA_SEP_PATTERN}\\s+(.+?)\\s+(?:to|towards|till|until)\\s+(.+)$`, 'iu'),
   );
-  if (enViaBeforeTo) {
+  if (
+    enViaBeforeTo &&
+    !/\s+(?:to|towards|till|until)\s+/i.test(enViaBeforeTo[1]) &&
+    !/\b(?:have|want|need|got|going|used|supposed|like)$/i.test(enViaBeforeTo[2].trim())
+  ) {
     const origin = cleanSpokenSegment(stripLeadingOriginIntent(enViaBeforeTo[1]));
     const viaStops = splitViaChunks(enViaBeforeTo[2]);
     const destination = stripTrailingHindiIntent(cleanSpokenSegment(enViaBeforeTo[3]));
     if (origin && destination && viaStops.length > 0) {
-      return { origin, destination, viaStops };
+      return finalizePlaces(origin, destination, viaStops);
     }
   }
 
-  // Pattern B: "X to Y via|vihar|halt|stop at Z [for 1 hour]" (or comma/then 3rd-5th location at end)
+  // Pattern B: "X to Y [and in between I have to halt at Z / via Z / halt at Z]" (or comma/then 3rd-5th location at end)
   const enMatch = preparedEn.match(
     /^(.+?)\s+(?:to|towards|till|until|tak|तक)\s+(.+?)$/iu,
   );
   if (enMatch) {
     const origin = cleanSpokenSegment(stripLeadingOriginIntent(enMatch[1]));
-    const rhs = stripTrailingHindiIntent(cleanSpokenSegment(enMatch[2]));
-    const rhsVia = rhs.match(new RegExp(`^(.+?)\\s+${EN_VIA_SEP_PATTERN}\\s+(.+)$`, 'iu'));
+    const rhs = stripTrailingIntentSuffix(cleanSpokenSegment(enMatch[2]));
+    const rhsVia = rhs.match(
+      new RegExp(`^(.+?)(?:\\s*,\\s*(?:and|then)?\\s*|\\s+(?:and|then)\\s+|\\s+)${EN_VIA_SEP_PATTERN}\\s+(.+)$`, 'iu'),
+    );
     if (origin && rhsVia) {
-      const destination = cleanSpokenSegment(rhsVia[1]);
+      const destination = stripTrailingIntentSuffix(cleanSpokenSegment(rhsVia[1]));
       const viaStops = splitViaChunks(rhsVia[2]);
       if (destination && viaStops.length > 0) {
-        return { origin, destination, viaStops };
+        return finalizePlaces(origin, destination, viaStops);
       }
     }
 
@@ -349,7 +443,7 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
         return { stop: parsed.cleanedStop || part, stayMinutes: parsed.stayMinutes };
       }).filter((v) => Boolean(v.stop));
       if (destination && viaStops.length > 0) {
-        return { origin, destination, viaStops };
+        return finalizePlaces(origin, destination, viaStops);
       }
     }
 
@@ -362,28 +456,38 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
         return { stop: parsed.cleanedStop || part, stayMinutes: parsed.stayMinutes };
       }).filter((v) => Boolean(v.stop));
       if (destination && viaStops.length > 0) {
-        return { origin, destination, viaStops };
+        return finalizePlaces(origin, destination, viaStops);
       }
     }
 
-    if (origin && rhs) return { origin, destination: rhs };
+    if (origin && rhs) return finalizePlaces(origin, rhs);
   }
 
-  // Kannada in spoken order: supports attached suffixes ("ಮೆಜೆಸ್ಟಿಕ್ನಿಂದ") and optional via ("ಮೂಲಕ", "ನಿಂತು").
-  const knCleaned = cleaned.replace(/^(?:(?:ನಾನು|ನನಗೆ|ನಾವು|ದಯವಿಟ್ಟು)\s+)+/u, '').trim();
+  // Kannada in spoken order: supports attached suffixes ("ಮೆಜೆಸ್ಟಿಕ್ನಿಂದ") and optional mid/end via ("ಮೂಲಕ", "ನಿಂತು", "ಮಧ್ಯದಲ್ಲಿ ... ನಿಲ್ಲಬೇಕು").
+  const knCleaned = cleaned.replace(/^(?:(?:ನಾನು|ನನಗೆ|ನಾವು|ದಯವಿಟ್ಟು|ದಯಮಾಡಿ)\s+)+/u, '').trim();
   const knNoVerb = knCleaned
-    .replace(/(?:\s+(?:ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಹೋಗ್ತೀನಿ|ಹೋಗುತ್ತೇನೆ|ಹೋಗೋಣ|ಬಸ್ ಬೇಕು|ಬಸ್ ಯಾವುದು|ಬಸ್|ಕಡೆಗೆ))+$/u, '')
+    .replace(/(?:\s+(?:ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಹೋಗ್ತೀನಿ|ಹೋಗುತ್ತೇನೆ|ಹೋಗೋಣ|ತಲುಪಬೇಕು|ಬಸ್ ಬೇಕು|ಬಸ್ ಯಾವುದು|ಬಸ್|ಕಡೆಗೆ))+$/u, '')
     .trim();
   const knMatch = knNoVerb.match(/^(.+?)(?:\u200c?(?:ಯಿಂದ|ನಿಂದ|ದಿಂದ)|\s+(?:ಇಂದ|ನಿಂದ))\s+(.+?)$/u);
   if (knMatch) {
     const origin = cleanSpokenSegment(knMatch[1]);
     const restKn = cleanSpokenSegment(knMatch[2]);
+    const knBetweenTrailing = restKn.match(
+      /^(.+?)(?:,?\s*(?:ಮತ್ತು|ನಂತರ|mattu|nantara)?\s*(?:ಮಧ್ಯದಲ್ಲಿ|ಮಧ್ಯೆ|ದಾರಿಯಲ್ಲಿ|madhyadalli|madhye))\s+(.+?)\s*(?:ನಿಲ್ಲಬೇಕು|ನಿಲ್ಲಬೇಕಾಗಿದೆ|ನಿಂತು|ಮೂಲಕ|nillabeku|nintu)?$/iu,
+    );
+    if (origin && knBetweenTrailing) {
+      const destination = stripKannadaDative(stripTrailingIntentSuffix(knBetweenTrailing[1]));
+      const viaStops = splitViaChunks(knBetweenTrailing[2]);
+      if (destination && viaStops.length > 0) {
+        return finalizePlaces(origin, destination, viaStops);
+      }
+    }
     const knInlineVia = restKn.match(/^(.+?)\s+(?:ಮೂಲಕ|ನಿಂತು)\s+(.+)$/u);
     if (origin && knInlineVia) {
       const viaStops = splitViaChunks(knInlineVia[1]);
       const destination = stripKannadaDative(knInlineVia[2]);
       if (destination && viaStops.length > 0) {
-        return { origin, destination, viaStops };
+        return finalizePlaces(origin, destination, viaStops);
       }
     }
     const knTrailingParts = restKn.split(/\s*(?:,|;|\bನಂತರ\b)\s*/u).map((p) => cleanSpokenSegment(p)).filter(Boolean);
@@ -391,32 +495,41 @@ export function extractPlacesFromTranscript(transcript: string): ParsedTranscrip
       const destination = stripKannadaDative(knTrailingParts[0]);
       const viaStops = splitViaChunks(knTrailingParts.slice(1).join(', '));
       if (destination && viaStops.length > 0) {
-        return { origin, destination, viaStops };
+        return finalizePlaces(origin, destination, viaStops);
       }
     }
     const destination = stripKannadaDative(restKn);
-    if (origin && destination) return { origin, destination };
+    if (origin && destination) return finalizePlaces(origin, destination);
   }
 
   return null;
 }
 
+export function looksLikeRouteSentence(transcript: string): boolean {
+  const cleaned = cleanSpokenSegment(transcript);
+  if (!cleaned) return false;
+  const parsed = extractPlacesFromTranscript(cleaned);
+  if (!parsed) return false;
+  if (parsed.origin.toLowerCase() === parsed.destination.toLowerCase()) return false;
+  return parsed.origin.length >= 2 && parsed.destination.length >= 2;
+}
+
 export function extractSingleDestinationPhrase(transcript: string): string {
   const cleaned = cleanSpokenSegment(transcript)
-    .replace(/^(?:i want to go to|take me to|go to|bus to|towards|to)\s+/i, '')
+    .replace(/^(?:i\s+want\s+to\s+go\s+to|i\s+need\s+to\s+go\s+to|take\s+me\s+to|go\s+to|bus\s+to|towards|to)\s+/i, '')
     .replace(/^(?:(?:मुझे|मैं|हमें|कृपया|ನಾನು|ನನಗೆ|ದಯವಿಟ್ಟು)\s+)+/u, '');
   const withoutHi = stripTrailingHindiIntent(cleaned);
   const withKnDative = withoutHi
     .replace(/\s+(?:ಗೆ|ಕ್ಕೆ|ಇಗೆ|ವರೆಗೆ|ತನಕ)$/u, '')
     .replace(/(?:\u200c?(?:ಕ್ಕೆ|ವರೆಗೆ|ತನಕ))$/u, '');
   if (/(?:ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಬಸ್)/u.test(transcript)) {
-    return cleanSpokenSegment(withKnDative.replace(/(?:\u200c?ಗೆ)$/u, ''));
+    return normalizeSpokenPlaceName(withKnDative.replace(/(?:\u200c?ಗೆ)$/u, ''));
   }
-  return cleanSpokenSegment(withKnDative);
+  return normalizeSpokenPlaceName(withKnDative);
 }
 
 export function extractRecoveryStopPhrase(transcript: string): string {
-  return cleanSpokenSegment(
+  return normalizeSpokenPlaceName(
     cleanSpokenSegment(transcript)
       .replace(/^(?:(?:i am at|i'm at|currently at|at|मैं|मुझे|अभी|अब|ನಾನು|ನನಗೆ|ಈಗ)\s+)+/iu, '')
       .replace(/\s+(?:पर हूँ|पर हूं|में हूँ|में हूं|स्टॉप पर हूँ|स्टॉप पर हूं|हूँ|हूं|ನಲ್ಲಿ ಇದ್ದೇನೆ|ಅಲ್ಲಿ ಇದ್ದೇನೆ|ಇದ್ದೇನೆ)$/u, '')

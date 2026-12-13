@@ -6,6 +6,7 @@ import {
   ArrowUpDown,
   Bus,
   Calendar,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -21,6 +22,7 @@ import {
   Plus,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Ticket,
   Volume2,
   VolumeX,
@@ -168,6 +170,21 @@ interface MobileCommuterViewProps {
   lastBusWarning?: LastBusWarning | null;
   onApplySafeLeaveBy?: (hhmm: string) => void;
   onOpenConductorCard?: (ctx: ConductorTicketContext) => void;
+  dictationText?: string;
+  onDictationChange?: (val: string) => void;
+  onDictationSubmit?: (overrideText?: string) => void;
+  dictationInputRef?: React.RefObject<HTMLInputElement>;
+  speechConfirm?: {
+    source: 'mic' | 'dictation';
+    origin: string;
+    viaStops: string[];
+    destination: string;
+    mode: 'plan' | 'recovery';
+    promptText: string;
+  } | null;
+  onConfirmSpeechRoute?: () => void;
+  onRepeatSpeechRoute?: () => void;
+  onFlushSentenceField?: (val: string, field: 'origin' | 'destination') => void;
 }
 
 function getMobileRouteDirectionText(route: RouteOption): string {
@@ -292,6 +309,14 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
   lastBusWarning = null,
   onApplySafeLeaveBy,
   onOpenConductorCard,
+  dictationText = '',
+  onDictationChange,
+  onDictationSubmit,
+  dictationInputRef,
+  speechConfirm = null,
+  onConfirmSpeechRoute,
+  onRepeatSpeechRoute,
+  onFlushSentenceField,
 }) => {
   const strings = getLanguageConfig(language);
   const activeRoute = routes[selectedRoute] || routes[0];
@@ -671,6 +696,12 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                   onFocus={() => onOriginFocus(true)}
                   onBlur={() => window.setTimeout(() => onOriginFocus(false), 200)}
                   onChange={(e) => onOriginChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && origin.trim()) {
+                      e.preventDefault();
+                      onFlushSentenceField?.(origin, 'origin');
+                    }
+                  }}
                   placeholder={recoveryMode ? strings.currentStopLabel : strings.startingPoint}
                   aria-label={recoveryMode ? strings.currentStopLabel : strings.startingPoint}
                 />
@@ -866,6 +897,12 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                   onFocus={() => onDestFocus(true)}
                   onBlur={() => window.setTimeout(() => onDestFocus(false), 200)}
                   onChange={(e) => onDestChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && destination.trim()) {
+                      e.preventDefault();
+                      onFlushSentenceField?.(destination, 'destination');
+                    }
+                  }}
                   placeholder={strings.destinationPoint}
                   aria-label={strings.destinationPoint}
                 />
@@ -920,6 +957,44 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
             <ArrowUpDown size={17} color="#E05A2B" />
           </button>
         </div>
+
+        {/* Compact External Dictation (Wispr Flow / Voice Keyboard) */}
+        {onDictationChange && onDictationSubmit && (
+          <div className="mobile-input-well" style={{ marginTop: 8, borderColor: 'rgba(15, 118, 110, 0.3)', background: '#F8FFFE' }}>
+            <Sparkles size={13} color="#0F766E" style={{ flexShrink: 0 }} />
+            <input
+              ref={dictationInputRef}
+              type="text"
+              className="mobile-stop-input"
+              value={dictationText}
+              onChange={(e) => onDictationChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && dictationText.trim()) {
+                  e.preventDefault();
+                  onDictationSubmit(dictationText);
+                }
+              }}
+              placeholder={
+                language === 'hi-IN'
+                  ? 'Wispr Flow या पूरा वाक्य बोलें/लिखें...'
+                  : language === 'kn-IN'
+                    ? 'Wispr Flow ಅಥವಾ ಪೂರ್ಣ ವಾಕ್ಯ ನಮೂದಿಸಿ...'
+                    : 'Wispr Flow: dictate full trip sentence...'
+              }
+              aria-label="Dictate with Wispr Flow or type a full trip sentence"
+            />
+            {dictationText.trim() && (
+              <button
+                type="button"
+                onClick={() => onDictationSubmit(dictationText)}
+                className="notice-action-btn"
+                style={{ background: '#0F766E', marginLeft: 0, padding: '4px 9px' }}
+              >
+                {language === 'hi-IN' ? 'समझें' : language === 'kn-IN' ? 'ಸರಿ' : 'Parse'}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Date & Departure Time Row + Full-Width Primary Search CTA */}
         <div className="mobile-datetime-grid">
@@ -987,7 +1062,66 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
           </div>
         )}
 
-        {confirmText && (
+        {speechConfirm && onConfirmSpeechRoute && onRepeatSpeechRoute && (
+          <div
+            className="notice-banner"
+            data-testid="mobile-post-speech-confirm-bar"
+            style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
+              gap: 8,
+              borderColor: '#0F766E',
+              background: '#F0FDFA',
+              color: '#111315',
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: 12 }}>
+              {speechConfirm.origin && (
+                <span className="selected-id-pill" style={{ background: '#FFFFFF', border: '1px solid rgba(15,118,110,0.3)', color: '#0F766E' }}>
+                  {language === 'hi-IN' ? 'शुरू:' : language === 'kn-IN' ? 'ಪ್ರಾರಂಭ:' : 'From:'} {speechConfirm.origin}
+                </span>
+              )}
+              {speechConfirm.viaStops.map((vName, vIdx) => (
+                <React.Fragment key={`${vName}-${vIdx}`}>
+                  <ArrowRight size={11} color="#7C3AED" />
+                  <span className="selected-id-pill" style={{ background: '#F5F3FF', border: '1px solid rgba(124,58,237,0.3)', color: '#5B21B6' }}>
+                    {language === 'hi-IN' ? 'वाया:' : language === 'kn-IN' ? 'ಮೂಲಕ:' : 'Via:'} {vName}
+                  </span>
+                </React.Fragment>
+              ))}
+              <ArrowRight size={11} color="#E05A2B" />
+              <span className="selected-id-pill" style={{ background: '#FFF7ED', border: '1px solid rgba(224,90,43,0.35)', color: '#C2410C' }}>
+                {language === 'hi-IN' ? 'मंज़िल:' : language === 'kn-IN' ? 'ಗಮ್ಯ:' : 'To:'} {speechConfirm.destination}
+              </span>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 7 }}>
+              <span className="mobile-wrap-text" style={{ fontSize: 12, fontWeight: 700, color: '#0F766E' }}>
+                {speechConfirm.promptText}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
+                <button
+                  type="button"
+                  onClick={onRepeatSpeechRoute}
+                  className="notice-action-btn"
+                  style={{ background: '#FFFFFF', color: '#111315', border: '1px solid #D8D3C8', marginLeft: 0 }}
+                >
+                  {language === 'hi-IN' ? 'फिर से बोलें' : language === 'kn-IN' ? 'ಮತ್ತೆ ಹೇಳಿ' : 'Repeat Again'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onConfirmSpeechRoute}
+                  className="notice-action-btn"
+                  style={{ marginLeft: 0, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                >
+                  <CheckCircle2 size={12} />
+                  <span>{language === 'hi-IN' ? 'सही है · बस खोजें' : language === 'kn-IN' ? 'ಸರಿ · ಬಸ್ ಹುಡುಕಿ' : 'Correct · Find Bus'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {confirmText && !speechConfirm && (
           <div className="notice-banner">
             <CircleHelp size={15} style={{ flexShrink: 0 }} />
             <span className="mobile-wrap-text" style={{ flex: 1 }}>{confirmText}</span>

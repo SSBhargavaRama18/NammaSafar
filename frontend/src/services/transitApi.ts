@@ -1,4 +1,4 @@
-import { HealthResponse, RouteGeometryResponse, RouteOption, StopCandidate } from '../types/transit';
+import { HealthResponse, RouteGeometryResponse, RouteOption, StopCandidate, ViaStopInput } from '../types/transit';
 import {
   ParsedRouteApiOutcome,
   parseRouteApiPayload,
@@ -57,6 +57,46 @@ export async function fetchPlanOrRecover(params: PlanOrRecoverParams): Promise<P
   let response: Response;
   try {
     response = await fetch(params.isRecovery ? '/api/recover' : '/api/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new Error(ROUTE_LOAD_FALLBACK_ERROR);
+  }
+
+  const bodyText = await response.text();
+  return parseRouteApiPayload(response.status, response.ok, bodyText);
+}
+
+export type PlanMultiParams = {
+  origin: string;
+  originStopId: string | null;
+  viaStops: ViaStopInput[];
+  destination: string;
+  destinationStopId: string | null;
+  serviceDate?: string;
+  departureTime?: string;
+};
+
+export async function fetchPlanMulti(params: PlanMultiParams): Promise<ParsedRouteApiOutcome> {
+  const payload = {
+    origin: params.origin,
+    origin_stop_id: params.originStopId,
+    via_stops: params.viaStops.map((v) => ({
+      stop: v.stop,
+      stop_id: v.stop_id,
+      stay_minutes: v.stay_minutes,
+    })),
+    destination: params.destination,
+    destination_stop_id: params.destinationStopId,
+    service_date: params.serviceDate || undefined,
+    departure_time: params.departureTime || undefined,
+  };
+
+  let response: Response;
+  try {
+    response = await fetch('/api/plan-multi', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

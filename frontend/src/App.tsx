@@ -6,39 +6,45 @@ import {
   Bus,
   Calendar,
   CheckCircle2,
-  CircleHelp,
   Clock,
   Database,
   HelpCircle,
   Languages,
   MapPin,
   Mic,
+  Plus,
   RotateCcw,
   ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
 import { AcousticCommandDeck } from './components/AcousticCommandDeck';
+import { ConductorTicketContext, ConductorTicketModal } from './components/ConductorTicketModal';
 import { JourneySchematicCard } from './components/JourneySchematicCard';
 import { MobileCommuterView, MobileTab } from './components/MobileCommuterView';
 import { ExpandedRouteMapModal, GeometryLoadStatus } from './components/RouteJourneyMap';
 import {
   analyzeHindiConfusableSpeech,
+  buildConductorKannadaSpeech,
+  buildGpsStopAlertSpeech,
   buildRouteChoiceSpeech,
   buildRouteSummarySpeech,
   cleanKannadaStopForSpeech,
   extractPlacesFromTranscript,
   extractRecoveryStopPhrase,
   extractSingleDestinationPhrase,
+  extractViaStopPhrase,
   findBrowserVoice,
   formatBusNumberForKannadaSpeech,
   formatDateForKannadaSpeech,
   getSpeechConstructor,
+  isStandaloneViaCommand,
   parseRouteApiPayload,
   PlannerApiError,
 } from './services/speechEngine';
 import {
   fetchHealth,
+  fetchPlanMulti,
   fetchPlanOrRecover,
   fetchRouteGeometry,
   searchStopsApi,
@@ -46,9 +52,11 @@ import {
 } from './services/transitApi';
 import {
   getLanguageConfig,
+  GpsAlertBanner,
   HealthResponse,
   LANGS,
   Language,
+  LastBusWarning,
   NearbyAlternative,
   PlanResponse,
   RouteGeometryResponse,
@@ -57,6 +65,9 @@ import {
   SpeechRecognitionLike,
   SpeechRecognitionResultLike,
   StopCandidate,
+  TrackingMode,
+  UserLocationPoint,
+  ViaStopInput,
   VoiceDemoShortcut,
   VoiceState,
 } from './types/transit';
@@ -66,11 +77,20 @@ import {
   getBengaluruTodayIso,
   getErrorMessage,
 } from './utils/routeAdapter';
-import { isStepWalkingTransition } from './utils/journeySimulation';
+import {
+  buildRouteTimeline,
+  createInitialGpsTrackerState,
+  evaluateGpsProgress,
+  GpsTrackerState,
+  isStepWalkingTransition,
+  RouteTimeline,
+} from './utils/journeySimulation';
 
 // Preserve exported helpers from App.tsx for automated regression scripts.
 export {
   analyzeHindiConfusableSpeech,
+  buildConductorKannadaSpeech,
+  buildGpsStopAlertSpeech,
   buildRouteChoiceSpeech,
   buildRouteSummarySpeech,
   cleanKannadaStopForSpeech,
@@ -105,6 +125,32 @@ export default function App() {
   const [ambiguousOrigin, setAmbiguousOrigin] = useState<StopCandidate[]>([]);
   const [ambiguousDest, setAmbiguousDest] = useState<StopCandidate[]>([]);
 
+  // Feature 2: Multi-stop / Via-stop journeys with dwell duration
+  const [viaStops, setViaStops] = useState<ViaStopInput[]>([]);
+  const viaStopsRef = useRef<ViaStopInput[]>([]);
+  const [viaFocusedIdx, setViaFocusedIdx] = useState<number | null>(null);
+  const [viaSuggestions, setViaSuggestions] = useState<Record<number, StopCandidate[]>>({});
+  const [ambiguousVia, setAmbiguousVia] = useState<Record<number, StopCandidate[]>>({});
+  const [lastBusWarning, setLastBusWarning] = useState<LastBusWarning | null>(null);
+  const viaAbortRef = useRef<AbortController | null>(null);
+  const viaSeqRef = useRef(0);
+
+  // Feature 3: Conductor-ready Kannada ticket card
+  const [conductorContext, setConductorContext] = useState<ConductorTicketContext | null>(null);
+
+  // Feature 1: Live phone / device GPS tracking & automated stop alerts
+  const [trackingMode, setTrackingMode] = useState<TrackingMode>('simulated');
+  const trackingModeRef = useRef<TrackingMode>('simulated');
+  const [gpsStatusText, setGpsStatusText] = useState('');
+  const [gpsError, setGpsError] = useState('');
+  const [gpsAlert, setGpsAlert] = useState<GpsAlertBanner | null>(null);
+  const gpsWatchIdRef = useRef<number | null>(null);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const gpsTrackerStateRef = useRef<GpsTrackerState>(createInitialGpsTrackerState());
+  const gpsArcDistanceRef = useRef<number | null>(null);
+  const gpsTimelineRef = useRef<RouteTimeline | null>(null);
+  const [userLocation, setUserLocation] = useState<UserLocationPoint | null>(null);
+
   // Shared plan, stop details, recovery, and walkthrough state
   const [routes, setRoutes] = useState<RouteOption[]>([]);
   const [nearbyAlternatives, setNearbyAlternatives] = useState<NearbyAlternative[]>([]);
@@ -136,8 +182,10 @@ export default function App() {
 
   // Voice & TTS state
   const [listening, setListening] = useState(false);
-  const [voiceTarget, setVoiceTarget] = useState<'full' | 'origin' | 'destination'>('full');
-  const voiceTargetRef = useRef<'full' | 'origin' | 'destination'>('full');
+  const [voiceTarget, setVoiceTarget] = useState<'full' | 'origin' | 'destination' | 'via'>('full');
+  const voiceTargetRef = useRef<'full' | 'origin' | 'destination' | 'via'>('full');
+  const viaVoiceIndexRef = useRef<number | null>(null);
+  const [listeningViaIdx, setListeningViaIdx] = useState<number | null>(null);
   const originStateRef = useRef({ text: '', stopId: null as string | null });
   const destStateRef = useRef({ text: '', stopId: null as string | null });
   const recoveryModeRef = useRef(false);
@@ -202,6 +250,22 @@ export default function App() {
 
   const currentLanguage = useMemo(() => getLanguageConfig(language), [language]);
   const activeRoute = routes[selectedRoute];
+  const activeTimeline = useMemo(
+    () => (activeRoute ? buildRouteTimeline(activeRoute, routeGeometry) : null),
+    [activeRoute, routeGeometry],
+  );
+
+  useEffect(() => {
+    gpsTimelineRef.current = activeTimeline;
+  }, [activeTimeline]);
+
+  useEffect(() => {
+    viaStopsRef.current = viaStops;
+  }, [viaStops]);
+
+  useEffect(() => {
+    trackingModeRef.current = trackingMode;
+  }, [trackingMode]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
@@ -229,6 +293,20 @@ export default function App() {
   }, [activeRoute, activeJourney, journeyCompleted, stopIndex, language, voiceEnabled, speechRate]);
 
   function getSimulationSnapshot(): SimulationSnapshot {
+    if (trackingModeRef.current === 'gps' && activeJourneyRef.current && gpsArcDistanceRef.current !== null) {
+      return {
+        activeJourney: activeJourneyRef.current,
+        journeyCompleted: journeyCompletedRef.current,
+        stopIndex: stopIndexRef.current,
+        isAnimating: false,
+        fromStopIndex: stopIndexRef.current,
+        toStopIndex: stopIndexRef.current,
+        progress: 0,
+        isWalking: false,
+        trackingMode: 'gps',
+        gpsArcDistanceM: gpsArcDistanceRef.current,
+      };
+    }
     const anim = animStateRef.current;
     if (anim && anim.active) {
       const raw =
@@ -245,6 +323,7 @@ export default function App() {
         toStopIndex: anim.toStopIndex,
         progress: eased,
         isWalking: anim.isWalking,
+        trackingMode: trackingModeRef.current,
       };
     }
     return {
@@ -256,6 +335,7 @@ export default function App() {
       toStopIndex: stopIndexRef.current,
       progress: 0,
       isWalking: false,
+      trackingMode: trackingModeRef.current,
     };
   }
 
@@ -273,11 +353,35 @@ export default function App() {
     };
   }
 
+  function releaseWakeLock() {
+    const wl = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (wl) {
+      void wl.release().catch(() => {});
+    }
+  }
+
+  function stopGpsWatch(resetPosition = false) {
+    if (gpsWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      gpsWatchIdRef.current = null;
+    }
+    releaseWakeLock();
+    if (resetPosition) {
+      gpsArcDistanceRef.current = null;
+      gpsTrackerStateRef.current = createInitialGpsTrackerState();
+      setGpsAlert(null);
+      setGpsError('');
+      setGpsStatusText('');
+    }
+  }
+
   function cancelSimulationAnimation(resetPosition = false) {
     if (rafIdRef.current !== null) {
       window.cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
     }
+    stopGpsWatch(resetPosition);
     animStateRef.current = null;
     setIsAnimating(false);
     if (resetPosition) {
@@ -585,7 +689,9 @@ export default function App() {
       }
       originAbortRef.current?.abort();
       destAbortRef.current?.abort();
+      viaAbortRef.current?.abort();
       geometryAbortRef.current?.abort();
+      stopGpsWatch(true);
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -654,6 +760,65 @@ export default function App() {
   }, [destination, destFocused, destinationStopId]);
 
   useEffect(() => {
+    if (viaFocusedIdx === null) return;
+    const targetVia = viaStops[viaFocusedIdx];
+    if (!targetVia || targetVia.stop_id) return;
+    const idx = viaFocusedIdx;
+    const timer = window.setTimeout(() => {
+      void runStopAutocomplete(targetVia.stop, viaSeqRef, viaAbortRef, (items) => {
+        setViaSuggestions((prev) => ({ ...prev, [idx]: items }));
+      });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [viaStops, viaFocusedIdx]);
+
+  // Re-acquire Screen Wake Lock when returning to visible tab while GPS tracking is active.
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onVisChange = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        activeJourneyRef.current &&
+        trackingModeRef.current === 'gps' &&
+        !wakeLockRef.current
+      ) {
+        const navWl = (navigator as Navigator & { wakeLock?: { request: (t: 'screen') => Promise<{ release: () => Promise<void> }> } }).wakeLock;
+        if (navWl?.request) {
+          void navWl.request('screen').then((lock) => { wakeLockRef.current = lock; }).catch(() => {});
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => document.removeEventListener('visibilitychange', onVisChange);
+  }, []);
+
+  // Passively track current user location on the map even while waiting at a bus stand / origin
+  const hasActiveRoute = Boolean(activeRoute);
+  useEffect(() => {
+    if (!hasActiveRoute || (activeJourney && trackingMode === 'gps')) return;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const acc = Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null;
+        setUserLocation({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: acc,
+        });
+      },
+      () => {
+        // Silently ignore passive geolocation errors so Simulated mode never shows noise
+      },
+      { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 },
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [hasActiveRoute, activeJourney, trackingMode]);
+
+  useEffect(() => {
     geometryAbortRef.current?.abort();
     geometryAbortRef.current = null;
     const reqSeq = ++geometrySeqRef.current;
@@ -708,6 +873,7 @@ export default function App() {
     nextDestStopId: string | null = destinationStopId,
     nextServiceDate = serviceDate,
     nextDepartureTime = departureTime,
+    nextViaStops: ViaStopInput[] = viaStopsRef.current,
   ) {
     setError('');
     setConfirmText('');
@@ -715,8 +881,10 @@ export default function App() {
     setHindiChoice(null);
     setNotice('');
     setScheduleNote('');
+    setLastBusWarning(null);
     setAmbiguousOrigin([]);
     setAmbiguousDest([]);
+    setAmbiguousVia({});
     setNearbyAlternatives([]);
     cancelSimulationAnimation(true);
     geometryAbortRef.current?.abort();
@@ -724,16 +892,31 @@ export default function App() {
     setGeometryStatus('idle');
     setLoading(true);
 
+    const activeViaList = isRecovery
+      ? []
+      : nextViaStops.filter((v) => v.stop.trim() || v.stop_id);
+
     try {
-      const outcome = await fetchPlanOrRecover({
-        origin: nextOrigin,
-        originStopId: nextOriginStopId,
-        destination: nextDestination,
-        destinationStopId: nextDestStopId,
-        serviceDate: nextServiceDate,
-        departureTime: nextDepartureTime,
-        isRecovery,
-      });
+      const outcome =
+        activeViaList.length > 0
+          ? await fetchPlanMulti({
+              origin: nextOrigin,
+              originStopId: nextOriginStopId,
+              viaStops: activeViaList,
+              destination: nextDestination,
+              destinationStopId: nextDestStopId,
+              serviceDate: nextServiceDate,
+              departureTime: nextDepartureTime,
+            })
+          : await fetchPlanOrRecover({
+              origin: nextOrigin,
+              originStopId: nextOriginStopId,
+              destination: nextDestination,
+              destinationStopId: nextDestStopId,
+              serviceDate: nextServiceDate,
+              departureTime: nextDepartureTime,
+              isRecovery,
+            });
 
       if (outcome.kind === 'ambiguous') {
         const detail = outcome.detail;
@@ -745,8 +928,23 @@ export default function App() {
           setDestination(detail.resolved_destination.display_name);
           setDestinationStopId(detail.resolved_destination.stop_id);
         }
+        if (detail.resolved_via_stops && activeViaList.length > 0) {
+          setViaStops((prev) =>
+            prev.map((item, idx) => {
+              const resolved = detail.resolved_via_stops?.[idx];
+              return resolved
+                ? { ...item, stop: resolved.display_name || resolved.stop_name, stop_id: resolved.stop_id }
+                : item;
+            }),
+          );
+        }
+        const nextAmbigVia: Record<number, StopCandidate[]> = {};
+        for (const vc of detail.via_candidates || []) {
+          if (vc.candidates?.length) nextAmbigVia[vc.via_index] = vc.candidates;
+        }
         setAmbiguousOrigin(detail.origin_candidates || []);
         setAmbiguousDest(detail.destination_candidates || []);
+        setAmbiguousVia(nextAmbigVia);
         setRoutes([]);
         setLastPlanResult(null);
         setStatus('Select exact stop');
@@ -768,6 +966,7 @@ export default function App() {
       if (result.destination_stop) setDestinationStopId(result.destination_stop.stop_id);
       if (result.service_date) setServiceDate(result.service_date);
       if (result.departure_time) setDepartureTime(result.departure_time);
+      setLastBusWarning(result.last_bus_warning || result.routes[0]?.last_bus_warning || null);
       setRoutes(result.routes);
       setNearbyAlternatives(result.nearby_alternatives || []);
       setSelectedRoute(0);
@@ -792,6 +991,10 @@ export default function App() {
         if (err.nearbyAlternatives && err.nearbyAlternatives.length > 0) {
           setNearbyAlternatives(err.nearbyAlternatives);
         }
+        const warn = err.detail?.last_bus_warning as LastBusWarning | undefined;
+        if (warn) {
+          setLastBusWarning(warn);
+        }
         const resolvedOrig = err.detail?.resolved_origin as StopCandidate | undefined;
         if (resolvedOrig?.stop_id) {
           setOrigin(resolvedOrig.display_name || resolvedOrig.stop_name);
@@ -802,6 +1005,15 @@ export default function App() {
           setDestination(resolvedDest.display_name || resolvedDest.stop_name);
           setDestinationStopId(resolvedDest.stop_id);
         }
+        const resolvedVias = err.detail?.resolved_via_stops as Array<StopCandidate | null> | undefined;
+        if (Array.isArray(resolvedVias)) {
+          setViaStops((prev) =>
+            prev.map((item, idx) => {
+              const r = resolvedVias[idx];
+              return r?.stop_id ? { ...item, stop: r.display_name || r.stop_name, stop_id: r.stop_id } : item;
+            }),
+          );
+        }
       }
       setError(msg);
       setStatus('Could not find a route');
@@ -811,11 +1023,15 @@ export default function App() {
     }
   }
 
+  function hasRemainingViaAmbiguity(nextAmbigVia: Record<number, StopCandidate[]> = ambiguousVia): boolean {
+    return Object.values(nextAmbigVia).some((list) => list && list.length > 0);
+  }
+
   function pickAmbiguousOrigin(candidate: StopCandidate) {
     setOrigin(candidate.display_name);
     setOriginStopId(candidate.stop_id);
     setAmbiguousOrigin([]);
-    if (ambiguousDest.length === 0 && (destinationStopId || destination.trim())) {
+    if (ambiguousDest.length === 0 && !hasRemainingViaAmbiguity() && (destinationStopId || destination.trim())) {
       void findRoute(candidate.display_name, destination, recoveryMode, candidate.stop_id, destinationStopId);
     }
   }
@@ -824,21 +1040,93 @@ export default function App() {
     setDestination(candidate.display_name);
     setDestinationStopId(candidate.stop_id);
     setAmbiguousDest([]);
-    if (ambiguousOrigin.length === 0 && (originStopId || origin.trim())) {
+    if (ambiguousOrigin.length === 0 && !hasRemainingViaAmbiguity() && (originStopId || origin.trim())) {
       void findRoute(origin, candidate.display_name, recoveryMode, originStopId, candidate.stop_id);
     }
+  }
+
+  function pickAmbiguousVia(viaIdx: number, candidate: StopCandidate) {
+    const updatedVia = viaStopsRef.current.map((item, idx) =>
+      idx === viaIdx ? { ...item, stop: candidate.display_name, stop_id: candidate.stop_id } : item,
+    );
+    viaStopsRef.current = updatedVia;
+    setViaStops(updatedVia);
+    const nextAmbigVia = { ...ambiguousVia };
+    delete nextAmbigVia[viaIdx];
+    setAmbiguousVia(nextAmbigVia);
+    if (
+      ambiguousOrigin.length === 0 &&
+      ambiguousDest.length === 0 &&
+      !hasRemainingViaAmbiguity(nextAmbigVia) &&
+      (originStopId || origin.trim()) &&
+      (destinationStopId || destination.trim())
+    ) {
+      void findRoute(origin, destination, false, originStopId, destinationStopId, serviceDate, departureTime, updatedVia);
+    }
+  }
+
+  function handleAddViaStop() {
+    if (viaStopsRef.current.length >= 3) return;
+    setViaStops((prev) => [...prev, { stop: '', stop_id: null, stay_minutes: 60 }]);
+  }
+
+  function handleRemoveViaStop(idx: number) {
+    setViaStops((prev) => prev.filter((_, i) => i !== idx));
+    setAmbiguousVia({});
+    setViaSuggestions({});
+    setViaFocusedIdx(null);
+  }
+
+  function handleViaStopChange(idx: number, val: string) {
+    setViaStops((prev) =>
+      prev.map((item, i) => (i === idx ? { ...item, stop: val, stop_id: null } : item)),
+    );
+    setAmbiguousVia((prev) => {
+      const next = { ...prev };
+      delete next[idx];
+      return next;
+    });
+  }
+
+  function handleViaStayChange(idx: number, mins: number) {
+    setViaStops((prev) =>
+      prev.map((item, i) => (i === idx ? { ...item, stay_minutes: mins } : item)),
+    );
+  }
+
+  function handlePickViaSuggestion(idx: number, item: StopCandidate) {
+    setViaStops((prev) =>
+      prev.map((v, i) => (i === idx ? { ...v, stop: item.display_name, stop_id: item.stop_id } : v)),
+    );
+    setViaSuggestions((prev) => ({ ...prev, [idx]: [] }));
+    setViaFocusedIdx(null);
+    setAmbiguousVia((prev) => {
+      const next = { ...prev };
+      delete next[idx];
+      return next;
+    });
+  }
+
+  function handleApplySafeLeaveBy(hhmm: string) {
+    departureTimeDirtyRef.current = true;
+    setDepartureTime(hhmm);
+    void findRoute(origin, destination, false, originStopId, destinationStopId, serviceDate, hhmm, viaStopsRef.current);
   }
 
   async function handleTranscript(
     text: string,
     confidence = 1,
     alternatives?: SpeechRecognitionResultLike[],
-    targetOverride?: 'full' | 'origin' | 'destination',
+    targetOverride?: 'full' | 'origin' | 'destination' | 'via',
+    viaIdxOverride?: number | null,
   ) {
     const cleaned = text.trim();
     const targetMode = targetOverride || voiceTargetRef.current;
+    const targetViaIdx = viaIdxOverride !== undefined ? viaIdxOverride : viaVoiceIndexRef.current;
     voiceTargetRef.current = 'full';
+    viaVoiceIndexRef.current = null;
     setVoiceTarget('full');
+    setListeningViaIdx(null);
     setTranscript(cleaned);
     setHindiChoice(null);
     setError('');
@@ -852,6 +1140,59 @@ export default function App() {
     const activeDest = destStateRef.current.text;
     const activeDestId = destStateRef.current.stopId;
     const activeRecovery = recoveryModeRef.current;
+
+    if (targetMode === 'via' || (targetMode === 'full' && !activeRecovery && (activeOrigin.trim() || activeOriginId) && (activeDest.trim() || activeDestId) && isStandaloneViaCommand(cleaned))) {
+      const parsedVias = extractViaStopPhrase(cleaned);
+      const fallbackStop = extractSingleDestinationPhrase(cleaned) || cleaned;
+      const itemsToApply: ViaStopInput[] = (
+        parsedVias.length > 0
+          ? parsedVias.map((v) => ({ stop: v.stop, stop_id: null, stay_minutes: v.stayMinutes }))
+          : [{ stop: fallbackStop, stop_id: null, stay_minutes: 30 }]
+      ).filter((v) => Boolean(v.stop));
+
+      if (itemsToApply.length > 0) {
+        let nextViaList: ViaStopInput[];
+        if (targetViaIdx !== null && targetViaIdx >= 0 && targetViaIdx < viaStopsRef.current.length) {
+          nextViaList = viaStopsRef.current.map((existing, idx) =>
+            idx === targetViaIdx ? itemsToApply[0] : existing,
+          );
+          if (itemsToApply.length > 1) {
+            nextViaList = [...nextViaList, ...itemsToApply.slice(1)].slice(0, 3);
+          }
+        } else {
+          nextViaList = [...viaStopsRef.current, ...itemsToApply].slice(0, 3);
+        }
+        viaStopsRef.current = nextViaList;
+        setViaStops(nextViaList);
+        setAmbiguousVia({});
+        if ((activeOrigin.trim() || activeOriginId) && (activeDest.trim() || activeDestId)) {
+          await findRoute(
+            activeOrigin,
+            activeDest,
+            false,
+            activeOriginId,
+            activeDestId,
+            serviceDate,
+            departureTime,
+            nextViaList,
+          );
+        } else {
+          const addedNames = itemsToApply.map((v) => v.stop).join(', ');
+          setConfirmText(`Added via stop: ${addedNames}. Enter starting point & destination to search.`);
+        }
+      }
+      return;
+    }
+
+    if (
+      targetMode === 'full' &&
+      gpsAlert &&
+      (gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route') &&
+      /^(?:recover|reroute|recovery|find recovery|रीकवर|नया मार्ग|ರಿಕವರ್|ಮರುಮಾರ್ಗ)$/i.test(cleaned)
+    ) {
+      handleTriggerOvershootRecovery(gpsAlert.suggestedRecoveryStop || gpsAlert.stopName);
+      return;
+    }
 
     if (
       targetMode === 'full' &&
@@ -994,24 +1335,43 @@ export default function App() {
     }
 
     if (found) {
+      const nextViaList: ViaStopInput[] = (found.viaStops || []).slice(0, 3).map((v) => ({
+        stop: v.stop,
+        stop_id: null,
+        stay_minutes: v.stayMinutes,
+      }));
+      viaStopsRef.current = nextViaList;
+      setViaStops(nextViaList);
       setOrigin(found.origin);
       setOriginStopId(null);
       setDestination(found.destination);
       setDestinationStopId(null);
       setAmbiguousOrigin([]);
       setAmbiguousDest([]);
+      setAmbiguousVia({});
       if (confidence < 0.55) {
         setPendingConfirm('plan');
+        const viaConfirm =
+          nextViaList.length > 0 ? ` via ${nextViaList.map((v) => v.stop).join(', ')}` : '';
         const confirmMsg =
           language === 'hi-IN'
-            ? `मैंने ${found.origin} से ${found.destination} सुना। क्या यह सही है?`
+            ? `मैंने ${found.origin} से ${found.destination}${nextViaList.length ? ` (${nextViaList.map((v) => v.stop).join(', ')} होकर)` : ''} सुना। क्या यह सही है?`
             : language === 'kn-IN'
-              ? `ನಾನು ${found.origin} ನಿಂದ ${found.destination} ಎಂದು ಕೇಳಿಸಿಕೊಂಡೆ. ಇದು ಸರಿಯೇ?`
-              : `I heard ${found.origin} to ${found.destination}. Is that correct?`;
+              ? `ನಾನು ${found.origin} ನಿಂದ ${found.destination}${nextViaList.length ? ` (${nextViaList.map((v) => v.stop).join(', ')} ಮೂಲಕ)` : ''} ಎಂದು ಕೇಳಿಸಿಕೊಂಡೆ. ಇದು ಸರಿಯೇ?`
+              : `I heard ${found.origin} to ${found.destination}${viaConfirm}. Is that correct?`;
         setConfirmText(confirmMsg);
         speak(confirmMsg, language, voiceEnabled);
       } else {
-        await findRoute(found.origin, found.destination, false, null, null);
+        await findRoute(
+          found.origin,
+          found.destination,
+          false,
+          null,
+          null,
+          serviceDate,
+          departureTime,
+          nextViaList,
+        );
       }
       return;
     }
@@ -1126,7 +1486,10 @@ export default function App() {
     }
   }
 
-  function startListening(targetMode: 'full' | 'origin' | 'destination' = 'full') {
+  function startListening(
+    targetMode: 'full' | 'origin' | 'destination' | 'via' = 'full',
+    viaIdx: number | null = null,
+  ) {
     terminateActiveRecognition();
     const sessionSeq = recognitionSessionSeqRef.current;
     setError('');
@@ -1135,12 +1498,16 @@ export default function App() {
       setTranscript('');
     }
     voiceTargetRef.current = targetMode;
+    viaVoiceIndexRef.current = targetMode === 'via' ? viaIdx : null;
     setVoiceTarget(targetMode);
+    setListeningViaIdx(targetMode === 'via' ? viaIdx : null);
     stopAudioPlayback();
     const SpeechRecognition = getSpeechConstructor();
     if (!SpeechRecognition) {
       voiceTargetRef.current = 'full';
+      viaVoiceIndexRef.current = null;
       setVoiceTarget('full');
+      setListeningViaIdx(null);
       setError(
         'Voice input is not supported in this browser. Open NammaSafar in the latest Google Chrome, or type your locations below.',
       );
@@ -1188,13 +1555,15 @@ export default function App() {
           }))
           .filter((item) => Boolean(item.transcript));
         const finalConfidence = confCount > 0 ? confSum / confCount : 1;
-        void handleTranscript(rawPrimary, finalConfidence, alternatives, targetMode);
+        void handleTranscript(rawPrimary, finalConfidence, alternatives, targetMode, viaIdx);
       };
       recognition.onerror = (event) => {
         if (sessionSeq !== recognitionSessionSeqRef.current) return;
         hadError = true;
         voiceTargetRef.current = 'full';
+        viaVoiceIndexRef.current = null;
         setVoiceTarget('full');
+        setListeningViaIdx(null);
         const messages: Record<string, string> = {
           'not-allowed': 'Microphone permission is blocked. Allow microphone access in your browser settings.',
           'no-speech': currentLanguage.retry,
@@ -1216,7 +1585,9 @@ export default function App() {
         setListening(false);
         if (!gotResult && !hadError) {
           voiceTargetRef.current = 'full';
+          viaVoiceIndexRef.current = null;
           setVoiceTarget('full');
+          setListeningViaIdx(null);
           setError(currentLanguage.retry);
           setStatus('Voice input unavailable');
           return;
@@ -1231,12 +1602,16 @@ export default function App() {
           ? 'Listening for destination…'
           : targetMode === 'origin'
             ? 'Listening for origin…'
-            : 'Listening…',
+            : targetMode === 'via'
+              ? `Listening for via stop${viaIdx !== null ? ` ${viaIdx + 1}` : ''}…`
+              : 'Listening…',
       );
     } catch {
       if (sessionSeq !== recognitionSessionSeqRef.current) return;
       voiceTargetRef.current = 'full';
+      viaVoiceIndexRef.current = null;
       setVoiceTarget('full');
+      setListeningViaIdx(null);
       setError('Could not start the microphone. Please check browser permission and try again.');
       setListening(false);
     }
@@ -1245,7 +1620,9 @@ export default function App() {
   function stopListening() {
     terminateActiveRecognition();
     voiceTargetRef.current = 'full';
+    viaVoiceIndexRef.current = null;
     setVoiceTarget('full');
+    setListeningViaIdx(null);
     setListening(false);
     setStatus('Ready when you are');
   }
@@ -1269,7 +1646,240 @@ export default function App() {
     setRecoveryMode(false);
   }
 
+  function triggerVibration(pattern: number[]) {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(pattern);
+      } catch {
+        // Ignore vibration failures on unsupported desktop browsers.
+      }
+    }
+  }
+
+  function handleTriggerOvershootRecovery(stopName: string) {
+    stopGpsWatch(true);
+    setMapExpanded(false);
+    setOrigin(stopName);
+    setOriginStopId(null);
+    setRecoveryMode(true);
+    void findRoute(stopName, destination, true, null, destinationStopId, serviceDate, getBengaluruCurrentHHMM(), []);
+  }
+
+  function startGpsTracking() {
+    if (!activeRoute || activeRoute.stops.length < 2) return;
+    if (activeJourneyRef.current && trackingModeRef.current === 'gps') {
+      cancelSimulationAnimation(true);
+      setStatus('Live GPS stopped');
+      return;
+    }
+
+    setGpsError('');
+    setGpsAlert(null);
+
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      setGpsError('Live GPS requires HTTPS or localhost. Switch to Simulated mode for insecure HTTP URLs.');
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsError('Geolocation is not supported in this browser/device. Use Simulated mode instead.');
+      return;
+    }
+
+    cancelSimulationAnimation(false);
+    gpsTrackerStateRef.current = createInitialGpsTrackerState();
+    gpsArcDistanceRef.current = 0;
+    activeJourneyRef.current = true;
+    journeyCompletedRef.current = false;
+    stopIndexRef.current = 0;
+    setActiveJourney(true);
+    setJourneyCompleted(false);
+    setStopIndex(0);
+    setStatus('Starting live GPS…');
+    setGpsStatusText('Acquiring GPS / device location fix…');
+    emitSimulationSnapshot();
+
+    // Request Screen Wake Lock when supported (phones/tablets/laptops).
+    const navWl = (navigator as Navigator & { wakeLock?: { request: (t: 'screen') => Promise<{ release: () => Promise<void> }> } }).wakeLock;
+    if (navWl?.request) {
+      void navWl.request('screen').then((lock) => { wakeLockRef.current = lock; }).catch(() => {});
+    }
+
+    let lastGpsTimestamp = 0;
+    const handleGpsPosition = (pos: GeolocationPosition) => {
+      if (!activeJourneyRef.current || trackingModeRef.current !== 'gps') return;
+      if (pos.timestamp && pos.timestamp === lastGpsTimestamp) return;
+      lastGpsTimestamp = pos.timestamp || Date.now();
+      const tl = gpsTimelineRef.current;
+      if (!tl) return;
+      const acc = Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null;
+      setUserLocation({
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        accuracy: acc,
+      });
+      const res = evaluateGpsProgress(tl, gpsTrackerStateRef.current, {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        accuracy: acc,
+      });
+
+        if (!res.accepted || !res.snap) {
+          setGpsStatusText(`Waiting for accurate fix (current ±${acc ?? '?'}m > 80m)`);
+          return;
+        }
+
+        gpsTrackerStateRef.current = res.state;
+        gpsArcDistanceRef.current = res.state.arcDistanceM;
+        setGpsError('');
+        setGpsStatusText(
+          `Live GPS ±${acc ?? '?'}m · ${res.snap.distanceToTargetStopM}m to ${res.snap.targetStop?.stopName || 'destination'}`,
+        );
+
+        if (res.state.confirmedStopIndex !== stopIndexRef.current) {
+          stopIndexRef.current = res.state.confirmedStopIndex;
+          setStopIndex(res.state.confirmedStopIndex);
+        }
+        emitSimulationSnapshot();
+
+        const lang = languageRef.current;
+        const vEnabled = voiceEnabledRef.current;
+        for (const ev of res.events) {
+          if (ev.type === 'stage1') {
+            triggerVibration([200, 100, 200]);
+            const msg = buildGpsStopAlertSpeech(
+              'stage1',
+              ev.stop.stopName,
+              ev.stop.stopNameKn,
+              lang,
+              ev.stopsRemaining,
+              ev.stop.isTransferAlight || ev.stop.isStopover,
+            );
+            setGpsAlert({
+              kind: 'stage1',
+              stopName: ev.stop.stopName,
+              stopNameKn: ev.stop.stopNameKn,
+              stopsRemaining: ev.stopsRemaining,
+              distanceM: ev.distanceM,
+              message: msg,
+            });
+            speak(msg, lang, vEnabled, speechRateRef.current);
+          } else if (ev.type === 'stage2') {
+            triggerVibration([300, 100, 300, 100, 300]);
+            const msg = buildGpsStopAlertSpeech(
+              'stage2',
+              ev.stop.stopName,
+              ev.stop.stopNameKn,
+              lang,
+              ev.stopsRemaining,
+              ev.stop.isTransferAlight || ev.stop.isStopover,
+            );
+            setGpsAlert({
+              kind: 'stage2',
+              stopName: ev.stop.stopName,
+              stopNameKn: ev.stop.stopNameKn,
+              stopsRemaining: ev.stopsRemaining,
+              distanceM: ev.distanceM,
+              message: msg,
+            });
+            speak(msg, lang, vEnabled, speechRateRef.current);
+          } else if (ev.type === 'arrived') {
+            triggerVibration([250, 100, 250]);
+            const msg = buildGpsStopAlertSpeech('arrived', ev.stop.stopName, ev.stop.stopNameKn, lang);
+            setGpsAlert({
+              kind: 'arrived',
+              stopName: ev.stop.stopName,
+              stopNameKn: ev.stop.stopNameKn,
+              message: msg,
+            });
+            activeJourneyRef.current = false;
+            journeyCompletedRef.current = true;
+            setActiveJourney(false);
+            setJourneyCompleted(true);
+            setStatus('Arrived via Live GPS');
+            stopGpsWatch(false);
+            emitSimulationSnapshot();
+            speak(msg, lang, vEnabled, speechRateRef.current);
+          } else if (ev.type === 'overshoot') {
+            triggerVibration([400, 150, 400]);
+            const msg = buildGpsStopAlertSpeech('overshoot', ev.stop.stopName, ev.stop.stopNameKn, lang);
+            setGpsAlert({
+              kind: 'overshoot',
+              stopName: ev.stop.stopName,
+              stopNameKn: ev.stop.stopNameKn,
+              distanceM: ev.overshootMeters,
+              suggestedRecoveryStop: ev.suggestedRecoveryStop.stopName,
+              message: msg,
+            });
+            speak(msg, lang, vEnabled, speechRateRef.current);
+          } else if (ev.type === 'off_route') {
+            triggerVibration([400, 150, 400]);
+            const msg = buildGpsStopAlertSpeech(
+              'off_route',
+              ev.suggestedRecoveryStop.stopName,
+              ev.suggestedRecoveryStop.stopNameKn,
+              lang,
+            );
+            setGpsAlert({
+              kind: 'off_route',
+              stopName: ev.suggestedRecoveryStop.stopName,
+              stopNameKn: ev.suggestedRecoveryStop.stopNameKn,
+              distanceM: ev.perpendicularDistanceM,
+              suggestedRecoveryStop: ev.suggestedRecoveryStop.stopName,
+              message: msg,
+            });
+            speak(msg, lang, vEnabled, speechRateRef.current);
+          }
+        }
+    };
+
+    navigator.geolocation.getCurrentPosition(
+      handleGpsPosition,
+      () => {},
+      {
+        enableHighAccuracy: true,
+        maximumAge: 10000,
+        timeout: 10000,
+      },
+    );
+
+    const watchId = navigator.geolocation.watchPosition(
+      handleGpsPosition,
+      (geoErr) => {
+        if (geoErr.code === 1) {
+          setGpsError('Location permission denied. Allow location access in browser settings or switch to Simulated mode.');
+          cancelSimulationAnimation(true);
+        } else if (geoErr.code === 2) {
+          setGpsError('Location unavailable right now. Move near a window or switch to Simulated mode.');
+        } else if (geoErr.code === 3) {
+          setGpsStatusText('Location fix timed out — still listening for GPS…');
+        } else {
+          setGpsError('Unable to read device GPS. Switch to Simulated mode.');
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        maximumAge: 3000,
+        timeout: 15000,
+      },
+    );
+    gpsWatchIdRef.current = watchId;
+  }
+
+  function handleChangeTrackingMode(nextMode: TrackingMode) {
+    if (nextMode === trackingModeRef.current) return;
+    cancelSimulationAnimation(true);
+    trackingModeRef.current = nextMode;
+    setTrackingMode(nextMode);
+    setGpsError('');
+    setGpsAlert(null);
+    setGpsStatusText('');
+  }
+
   function startJourney() {
+    if (trackingModeRef.current === 'gps') {
+      startGpsTracking();
+      return;
+    }
     if (!activeRoute || activeRoute.stops.length < 2) return;
     cancelSimulationAnimation(false);
     activeJourneyRef.current = true;
@@ -1475,6 +2085,13 @@ export default function App() {
     setDestSuggestions([]);
     setAmbiguousOrigin([]);
     setAmbiguousDest([]);
+    setViaStops([]);
+    viaStopsRef.current = [];
+    setViaSuggestions({});
+    setAmbiguousVia({});
+    setViaFocusedIdx(null);
+    setLastBusWarning(null);
+    setConductorContext(null);
     setRoutes([]);
     setNearbyAlternatives([]);
     setLastPlanResult(null);
@@ -1712,6 +2329,35 @@ export default function App() {
     onSpeakGuide: () => speak(currentSpokenSummary, language, true),
     onStopSpeaking: stopAudioPlayback,
     onRunShortcut: handleRunShortcut,
+    trackingMode,
+    onChangeTrackingMode: handleChangeTrackingMode,
+    gpsStatusText,
+    gpsError,
+    gpsAlert,
+    onTriggerOvershootRecovery: handleTriggerOvershootRecovery,
+    viaStops,
+    viaFocusedIdx,
+    viaSuggestions,
+    ambiguousVia,
+    onAddViaStop: handleAddViaStop,
+    onRemoveViaStop: handleRemoveViaStop,
+    onViaStopChange: handleViaStopChange,
+    onViaStayChange: handleViaStayChange,
+    onViaFocus: setViaFocusedIdx,
+    onPickViaSuggestion: handlePickViaSuggestion,
+    onPickAmbiguousVia: pickAmbiguousVia,
+    onSpeakViaStop: (idx: number | null = null) => {
+      if (listening && voiceTargetRef.current === 'via' && viaVoiceIndexRef.current === idx) {
+        stopListening();
+      } else {
+        startListening('via', idx);
+      }
+    },
+    listeningViaIdx,
+    lastBusWarning,
+    onApplySafeLeaveBy: handleApplySafeLeaveBy,
+    onOpenConductorCard: setConductorContext,
+    userLocation,
   };
 
   return (
@@ -1894,15 +2540,213 @@ export default function App() {
                         )}
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={handleSwapStops}
-                        className="swap-fab"
-                        aria-label="Swap starting point and destination"
-                        title="Swap origin and destination"
-                      >
-                        <ArrowUpDown size={15} />
-                      </button>
+                      {/* Intermediate Via Stops (1 to 3) */}
+                      {!recoveryMode && viaStops.map((via, vIdx) => {
+                        const vSuggs = viaSuggestions[vIdx] || [];
+                        return (
+                          <div key={`desktop-via-${vIdx}`} className="autocomplete-field-wrap autocomplete-wrap">
+                            <div className="stop-well" style={{ borderColor: 'rgba(124,58,237,0.38)' }}>
+                              <div className="stop-well-top">
+                                <label htmlFor={`desktop-via-input-${vIdx}`} className="stop-well-label" style={{ color: '#7C3AED' }}>
+                                  ◆ VIA STOP {vIdx + 1}
+                                </label>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  {via.stop_id && <span className="selected-id-pill">Selected</span>}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveViaStop(vIdx)}
+                                    aria-label={`Remove via stop ${vIdx + 1}`}
+                                    style={{ border: 0, background: 'transparent', padding: 2, color: '#787F87', cursor: 'pointer', display: 'grid', placeItems: 'center' }}
+                                  >
+                                    <X size={13} />
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="stop-input-row" style={{ gap: 6 }}>
+                                <input
+                                  id={`desktop-via-input-${vIdx}`}
+                                  className="stop-input"
+                                  value={via.stop}
+                                  onFocus={() => setViaFocusedIdx(vIdx)}
+                                  onBlur={() => window.setTimeout(() => setViaFocusedIdx(null), 160)}
+                                  onChange={(e) => handleViaStopChange(vIdx, e.target.value)}
+                                  placeholder="e.g. Jayanagar, Silk Board"
+                                />
+                                <select
+                                  aria-label={`Stay duration at via stop ${vIdx + 1}`}
+                                  value={[30, 60, 120].includes(via.stay_minutes) ? String(via.stay_minutes) : 'custom'}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val !== 'custom') handleViaStayChange(vIdx, Number(val));
+                                  }}
+                                  className="font-mono-code"
+                                  style={{
+                                    border: '1px solid #D8D3C8',
+                                    borderRadius: 7,
+                                    background: '#FAF8F4',
+                                    padding: '4px 6px',
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    color: '#5B21B6',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <option value="30">Stay 30m</option>
+                                  <option value="60">Stay 1h</option>
+                                  <option value="120">Stay 2h</option>
+                                  <option value="custom">Custom</option>
+                                </select>
+                                <input
+                                  type="number"
+                                  min={5}
+                                  max={720}
+                                  step={5}
+                                  value={via.stay_minutes}
+                                  onChange={(e) => handleViaStayChange(vIdx, Math.max(0, Math.min(720, Number(e.target.value) || 0)))}
+                                  aria-label={`Custom stay minutes for via stop ${vIdx + 1}`}
+                                  className="font-mono-code"
+                                  style={{
+                                    width: 52,
+                                    border: '1px solid #D8D3C8',
+                                    borderRadius: 7,
+                                    padding: '4px 5px',
+                                    fontSize: 11,
+                                    textAlign: 'center',
+                                    flexShrink: 0,
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    listening && voiceTarget === 'via' && listeningViaIdx === vIdx
+                                      ? stopListening()
+                                      : startListening('via', vIdx)
+                                  }
+                                  title={`Speak via stop ${vIdx + 1}`}
+                                  aria-label={`Speak via stop ${vIdx + 1}`}
+                                  style={{
+                                    border: 0,
+                                    background:
+                                      listening && voiceTarget === 'via' && listeningViaIdx === vIdx
+                                        ? '#7C3AED'
+                                        : 'transparent',
+                                    color:
+                                      listening && voiceTarget === 'via' && listeningViaIdx === vIdx
+                                        ? '#FFFFFF'
+                                        : '#7C3AED',
+                                    borderRadius: 8,
+                                    width: 26,
+                                    height: 26,
+                                    display: 'grid',
+                                    placeItems: 'center',
+                                    cursor: 'pointer',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <Mic size={13} />
+                                </button>
+                              </div>
+                            </div>
+
+                            {viaFocusedIdx === vIdx && !via.stop_id && vSuggs.length > 0 && (
+                              <div className="suggestions-dropdown" role="listbox" aria-label={`Via stop ${vIdx + 1} suggestions`}>
+                                {vSuggs.map((item) => (
+                                  <button
+                                    key={item.stop_id}
+                                    type="button"
+                                    className="suggestion-item"
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      handlePickViaSuggestion(vIdx, item);
+                                    }}
+                                  >
+                                    <strong>
+                                      {item.stop_name}
+                                      {item.kannada_name && <em> ({item.kannada_name})</em>}
+                                    </strong>
+                                    <small>{formatStopMeta(item) || item.stop_id}</small>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 4, paddingRight: 14 }}>
+                        {!recoveryMode && viaStops.length < 3 ? (
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                            <button
+                              type="button"
+                              onClick={handleAddViaStop}
+                              className="font-mono-code"
+                              style={{
+                                border: 0,
+                                background: 'transparent',
+                                padding: '2px 6px',
+                                color: '#0F766E',
+                                fontSize: 11,
+                                fontWeight: 700,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <Plus size={12} />
+                              <span>Add via stop</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                listening && voiceTarget === 'via' && listeningViaIdx === null
+                                  ? stopListening()
+                                  : startListening('via', null)
+                              }
+                              className="font-mono-code"
+                              aria-label="Add via stop by voice"
+                              style={{
+                                border: '1px solid rgba(124,58,237,0.35)',
+                                background:
+                                  listening && voiceTarget === 'via' && listeningViaIdx === null
+                                    ? '#7C3AED'
+                                    : '#F5F3FF',
+                                color:
+                                  listening && voiceTarget === 'via' && listeningViaIdx === null
+                                    ? '#FFFFFF'
+                                    : '#5B21B6',
+                                borderRadius: 999,
+                                padding: '3px 9px',
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <Mic size={11} />
+                              <span>
+                                {listening && voiceTarget === 'via' && listeningViaIdx === null
+                                  ? 'Listening…'
+                                  : 'Speak via'}
+                              </span>
+                            </button>
+                          </div>
+                        ) : (
+                          <span />
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleSwapStops}
+                          className="swap-fab"
+                          style={{ position: 'static', transform: 'none' }}
+                          aria-label="Swap starting point and destination"
+                          title="Swap origin and destination"
+                        >
+                          <ArrowUpDown size={15} />
+                        </button>
+                      </div>
 
                       {/* Destination */}
                       <div className="autocomplete-field-wrap autocomplete-wrap">
@@ -2033,7 +2877,7 @@ export default function App() {
                     </div>
 
                     {/* Inline Ambiguous Stop Picker (409 AMBIGUOUS_STOP) */}
-                    {(ambiguousOrigin.length > 0 || ambiguousDest.length > 0) && (
+                    {(ambiguousOrigin.length > 0 || ambiguousDest.length > 0 || hasRemainingViaAmbiguity()) && (
                       <div className="ambiguity-panel">
                         {ambiguousOrigin.length > 0 && (
                           <div className="ambiguity-group">
@@ -2055,6 +2899,31 @@ export default function App() {
                             </div>
                           </div>
                         )}
+
+                        {Object.entries(ambiguousVia).map(([idxStr, cands]) => {
+                          const vIdx = Number(idxStr);
+                          if (!cands || cands.length === 0) return null;
+                          return (
+                            <div key={`desktop-amb-via-${vIdx}`} className="ambiguity-group">
+                              <p className="font-mono-code" style={{ margin: 0, fontSize: 10.5, fontWeight: 700, color: '#92400E' }}>
+                                CHOOSE EXACT VIA STOP {vIdx + 1} FOR “{viaStops[vIdx]?.stop || ''}”
+                              </p>
+                              <div className="candidate-list">
+                                {cands.map((cand) => (
+                                  <button
+                                    key={cand.stop_id}
+                                    type="button"
+                                    className="candidate-card"
+                                    onClick={() => pickAmbiguousVia(vIdx, cand)}
+                                  >
+                                    <strong>{cand.stop_name}</strong>
+                                    <small>{formatStopMeta(cand) || `Stop ID: ${cand.stop_id}`}</small>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
 
                         {ambiguousDest.length > 0 && (
                           <div className="ambiguity-group">
@@ -2219,6 +3088,16 @@ export default function App() {
                   scheduleNote={scheduleNote}
                   nearbyAlternatives={nearbyAlternatives}
                   onSelectNearbyAlternative={handleSelectNearbyAlternative}
+                  trackingMode={trackingMode}
+                  onChangeTrackingMode={handleChangeTrackingMode}
+                  gpsStatusText={gpsStatusText}
+                  gpsError={gpsError}
+                  gpsAlert={gpsAlert}
+                  onTriggerOvershootRecovery={handleTriggerOvershootRecovery}
+                  lastBusWarning={lastBusWarning}
+                  onApplySafeLeaveBy={handleApplySafeLeaveBy}
+                  onOpenConductorCard={setConductorContext}
+                  userLocation={userLocation}
                 />
               </div>
             </div>
@@ -2284,6 +3163,13 @@ export default function App() {
           journeyCompleted={journeyCompleted}
           stopIndex={stopIndex}
           isAnimating={isAnimating}
+          trackingMode={trackingMode}
+          onChangeTrackingMode={handleChangeTrackingMode}
+          gpsStatusText={gpsStatusText}
+          gpsError={gpsError}
+          gpsAlert={gpsAlert}
+          onTriggerOvershootRecovery={handleTriggerOvershootRecovery}
+          userLocation={userLocation}
           getSimulationSnapshot={getSimulationSnapshot}
           subscribeSimulation={subscribeSimulation}
           onStartJourney={startJourney}
@@ -2296,6 +3182,13 @@ export default function App() {
         />
         );
       })()}
+
+      {/* CONDUCTOR-READY KANNADA TICKET & STOP ALERT MODAL */}
+      <ConductorTicketModal
+        isOpen={Boolean(conductorContext)}
+        context={conductorContext}
+        onClose={() => setConductorContext(null)}
+      />
 
       {/* LIVE GTFS TRANSPARENCY MODAL */}
       {showGtfsModal && (

@@ -10,6 +10,7 @@ import {
   Clock,
   Footprints,
   IndianRupee,
+  LocateFixed,
   MapPin,
   Mic,
   Navigation,
@@ -18,23 +19,28 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Ticket,
   Volume2,
 } from 'lucide-react';
 import {
   getLanguageConfig,
+  GpsAlertBanner,
   Language,
+  LastBusWarning,
   NearbyAlternative,
   RouteGeometryResponse,
   RouteOption,
   SimulationSnapshot,
   StopCandidate,
+  TrackingMode,
+  UserLocationPoint,
 } from '../types/transit';
+import { ConductorTicketContext } from './ConductorTicketModal';
 import { GeometryLoadStatus, RouteMapPreview } from './RouteJourneyMap';
 import {
   formatApproximateWalk,
   formatDisplayTime,
   formatStopMeta,
-  getFareHeadline,
   getFareSummaryDetails,
   getRouteTimingSummary,
   getSegmentFrequencyLabel,
@@ -92,13 +98,22 @@ interface JourneySchematicCardProps {
   scheduleNote: string;
   nearbyAlternatives?: NearbyAlternative[];
   onSelectNearbyAlternative?: (alt: NearbyAlternative) => void;
+  trackingMode?: TrackingMode;
+  onChangeTrackingMode?: (mode: TrackingMode) => void;
+  gpsStatusText?: string;
+  gpsError?: string;
+  gpsAlert?: GpsAlertBanner | null;
+  onTriggerOvershootRecovery?: (stopName: string) => void;
+  userLocation?: UserLocationPoint | null;
+  lastBusWarning?: LastBusWarning | null;
+  onApplySafeLeaveBy?: (hhmm: string) => void;
+  onOpenConductorCard?: (ctx: ConductorTicketContext) => void;
 }
 
 export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   language,
   routes,
   selectedRoute,
-  onSelectRoute,
   onSelectRouteAndOpen,
   onRegisterCardRef,
   origin,
@@ -140,9 +155,20 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
   scheduleNote,
   nearbyAlternatives = [],
   onSelectNearbyAlternative,
+  trackingMode = 'simulated',
+  onChangeTrackingMode,
+  gpsStatusText = '',
+  gpsError = '',
+  gpsAlert = null,
+  onTriggerOvershootRecovery,
+  userLocation = null,
+  lastBusWarning = null,
+  onApplySafeLeaveBy,
+  onOpenConductorCard,
 }) => {
   const strings = getLanguageConfig(language);
   const [expandedStops, setExpandedStops] = useState<boolean>(true);
+  const [conductorLegIdx, setConductorLegIdx] = useState<number>(0);
   const activeRoute = routes[selectedRoute] || routes[0];
 
   const renderNearbyAlternativesBox = (forEmptyState: boolean) => {
@@ -370,13 +396,61 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
     </div>
   );
 
+  const effectiveLastBusWarning = lastBusWarning || activeRoute?.last_bus_warning || null;
+
+  const renderLastBusWarningBox = (warn: LastBusWarning | null) => {
+    if (!warn) return null;
+    return (
+      <div
+        className="notice-banner"
+        data-testid="last-bus-warning-banner"
+        style={{
+          borderColor: '#D97706',
+          background: '#FFFBEB',
+          color: '#78350F',
+          marginBottom: 14,
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 9, flex: '1 1 260px' }}>
+          <AlertTriangle size={16} color="#D97706" style={{ flexShrink: 0, marginTop: 2 }} />
+          <div style={{ fontSize: 12, lineHeight: 1.45 }}>
+            <div className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: '#B45309' }}>
+              LAST-BUS SCHEDULE WARNING
+              {warn.last_departure_time ? ` · LAST BUS ${warn.last_departure_time}` : ''}
+            </div>
+            <div style={{ marginTop: 2 }}>{warn.message}</div>
+          </div>
+        </div>
+        {warn.latest_safe_leave_by && onApplySafeLeaveBy && (
+          <button
+            type="button"
+            onClick={() => onApplySafeLeaveBy(warn.latest_safe_leave_by!)}
+            className="notice-action-btn"
+            style={{ background: '#B45309' }}
+          >
+            Leave at {warn.latest_safe_leave_by}
+          </button>
+        )}
+      </div>
+    );
+  };
+
   if (routes.length === 0) {
-    if (!recoveryMode && nearbyAlternatives.length === 0) {
+    if (!recoveryMode && nearbyAlternatives.length === 0 && !effectiveLastBusWarning) {
       return null;
     }
     return (
       <section className="tactile-card" style={{ overflow: 'hidden' }}>
         {recoveryMode && renderAmberRecoveryBanner()}
+        {effectiveLastBusWarning && (
+          <div style={{ padding: '16px 20px 4px' }}>
+            {renderLastBusWarningBox(effectiveLastBusWarning)}
+          </div>
+        )}
         {nearbyAlternatives.length > 0 && (
           <div style={{ padding: 20 }}>
             {renderNearbyAlternativesBox(true)}
@@ -386,8 +460,6 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
     );
   }
 
-  const leg1 = activeRoute.segments[0];
-  const primaryBus = leg1?.route_short_name || leg1?.line_name || activeRoute.label;
   const activeTiming = getRouteTimingSummary(activeRoute);
   const activeFareDetails = getFareSummaryDetails(activeRoute.fare, recoveryMode);
   const transferBreakdown = getTransferFareBreakdown(activeRoute.fare);
@@ -542,7 +614,8 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
               </div>
               <div style={{ fontSize: 10.5, color: '#4A5056', marginTop: 2, lineHeight: 1.4 }}>
                 {activeTiming.rideMinutes}m riding
-                {activeRoute.transfer_count > 0 ? ` · ${activeTiming.transferWaitMinutes}m transfer wait` : ''}
+                {activeRoute.total_stay_minutes ? ` · ${activeRoute.total_stay_minutes}m planned stay` : ''}
+                {activeRoute.transfer_count > 0 && !activeRoute.is_multi_stop ? ` · ${activeTiming.transferWaitMinutes}m transfer wait` : ''}
                 {` · ${activeTiming.scheduledDurationMinutes}m trip`}
                 {activeTiming.preBoardWaitMinutes > 0
                   ? ` (excludes ${activeTiming.preBoardWaitMinutes}m pre-board wait · ${activeTiming.totalElapsedMinutes}m from ${activeRoute.depart_after_time || 'search'})`
@@ -587,6 +660,142 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
         </div>
       </div>
 
+      {/* Prominent Conductor-Ready Kannada Card (Directly Before Map) */}
+      {onOpenConductorCard && activeRoute.segments.length > 0 && (() => {
+        const safeLegIdx = Math.min(conductorLegIdx, activeRoute.segments.length - 1);
+        const cSeg = activeRoute.segments[safeLegIdx] || activeRoute.segments[0];
+        const cBus = cSeg.route_short_name || cSeg.line_name;
+        const cFare = activeRoute.fare?.legs[safeLegIdx];
+        const cBoard = cSeg.boarding_stop?.stop_name || cSeg.stops[0] || origin;
+        const cAlightEn = cSeg.alighting_stop?.stop_name || cSeg.stops[cSeg.stops.length - 1] || destination;
+        const cAlightKn =
+          cSeg.alighting_stop?.kannada_name ||
+          cSeg.stops_kn?.[cSeg.stops.length - 1] ||
+          '';
+        const cPrimaryStop = cAlightKn && cAlightKn !== cAlightEn ? cAlightKn : cAlightEn;
+        const isCovered = activeRoute.fare?.ticket_model === 'single_transfer_ticket';
+
+        return (
+          <div
+            data-testid="conductor-featured-card"
+            style={{
+              borderBottom: '1px solid #E6E2D8',
+              background: '#FAF8F4',
+              padding: '16px 20px',
+            }}
+          >
+            <div
+              className="obsidian-deck"
+              style={{
+                padding: '16px 18px',
+                borderRadius: 16,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
+              }}
+            >
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span
+                    style={{
+                      width: 30,
+                      height: 30,
+                      borderRadius: 9,
+                      background: '#E05A2B',
+                      color: '#FFFFFF',
+                      display: 'grid',
+                      placeItems: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Ticket size={16} />
+                  </span>
+                  <span className="font-mono-code" style={{ fontSize: 10.5, fontWeight: 700, color: '#2DD4BF', letterSpacing: '0.06em' }}>
+                    CONDUCTOR TICKET & STOP ALERT CARD · ಕಂಡಕ್ಟರ್ ಕಾರ್ಡ್
+                  </span>
+                </div>
+
+                {activeRoute.segments.length > 1 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }} role="group" aria-label="Select bus leg for conductor card">
+                    {activeRoute.segments.map((segItem, idx) => {
+                      const bName = segItem.route_short_name || segItem.line_name;
+                      const active = idx === safeLegIdx;
+                      return (
+                        <button
+                          key={`cond-tab-${segItem.line_id}-${idx}`}
+                          type="button"
+                          onClick={() => setConductorLegIdx(idx)}
+                          className="font-mono-code"
+                          style={{
+                            border: active ? '1px solid #2DD4BF' : '1px solid rgba(255,255,255,0.2)',
+                            background: active ? 'rgba(45,212,191,0.18)' : 'rgba(255,255,255,0.06)',
+                            color: active ? '#2DD4BF' : 'rgba(255,255,255,0.78)',
+                            borderRadius: 8,
+                            padding: '4px 9px',
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Leg {idx + 1}: {bName}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 14 }}>
+                <div style={{ minWidth: 0, flex: '1 1 260px' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                    <span className="bus-badge-pill" style={{ padding: '4px 10px', fontSize: 12 }}>
+                      <Bus size={13} />
+                      <span>{cBus}</span>
+                    </span>
+                    <span className="font-mono-code" style={{ fontSize: 11, color: 'rgba(255,255,255,0.75)' }}>
+                      {cBoard} →
+                    </span>
+                    <span className="font-mono-code" style={{ borderRadius: 999, background: 'rgba(251,191,36,0.16)', color: '#FBBF24', padding: '3px 9px', fontSize: 10.5, fontWeight: 700 }}>
+                      {isCovered
+                        ? 'Covered by transfer'
+                        : cFare?.status === 'priced' && cFare.amount_display
+                          ? `${cFare.amount_display} / ticket`
+                          : 'Fare N/A'}
+                    </span>
+                  </div>
+
+                  <div className="font-display" style={{ marginTop: 8, fontSize: 22, fontWeight: 700, color: '#FFFFFF', lineHeight: 1.2 }}>
+                    {cPrimaryStop}
+                  </div>
+                  {cAlightKn && cAlightKn !== cAlightEn && (
+                    <div style={{ marginTop: 2, fontSize: 13, color: 'rgba(255,255,255,0.78)', fontWeight: 500 }}>
+                      Alight at {cAlightEn}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenConductorCard({
+                      segment: cSeg,
+                      legFare: cFare,
+                      legIndex: safeLegIdx,
+                      isTransferCovered: isCovered,
+                    })
+                  }
+                  className="cta-terracotta"
+                  style={{ padding: '12px 18px', fontSize: 13.5, flexShrink: 0 }}
+                >
+                  <Ticket size={16} />
+                  <span>Show Conductor Card</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Compact Selected-Route Map Preview */}
       {showMapPreview && (
         <RouteMapPreview
@@ -598,6 +807,13 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
           journeyCompleted={journeyCompleted}
           stopIndex={stopIndex}
           isAnimating={isAnimating}
+          trackingMode={trackingMode}
+          onChangeTrackingMode={onChangeTrackingMode}
+          gpsStatusText={gpsStatusText}
+          gpsError={gpsError}
+          gpsAlert={gpsAlert}
+          onTriggerOvershootRecovery={onTriggerOvershootRecovery}
+          userLocation={userLocation}
           getSimulationSnapshot={getSimulationSnapshot}
           subscribeSimulation={subscribeSimulation}
           onStartJourney={onStartJourney}
@@ -614,9 +830,11 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
 
       {/* Vertical Transit Spine & Interactive Walkthrough */}
       <div style={{ padding: '18px 20px' }}>
+        {renderLastBusWarningBox(effectiveLastBusWarning)}
         {renderNearbyAlternativesBox(false)}
         {activeRoute.segments.map((seg, segIdx) => {
           const isTransferLeg = segIdx > 0;
+          const stopover = activeRoute.via_stopovers?.find((v) => v.segment_index_after === segIdx);
           const xferInfo =
             segIdx > 0
               ? activeRoute.transfers?.[segIdx - 1] ?? (segIdx === 1 ? activeRoute.transfer_details ?? undefined : undefined)
@@ -658,7 +876,36 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
 
           return (
             <div key={`${seg.line_id}-${segIdx}`}>
-              {isTransferLeg && xferName && (
+              {isTransferLeg && stopover ? (
+                <div
+                  data-testid={`stopover-divider-${stopover.via_index}`}
+                  style={{
+                    margin: '14px 0',
+                    borderRadius: 12,
+                    border: '2px dashed rgba(124,58,237,0.45)',
+                    background: '#F5F3FF',
+                    padding: 13,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                    <span style={{ width: 32, height: 32, borderRadius: 9, background: '#7C3AED', color: '#FFF', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
+                      <Clock size={16} />
+                    </span>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span className="font-mono-code" style={{ fontSize: 11.5, fontWeight: 700, color: '#5B21B6' }}>
+                          STAY {stopover.stay_minutes >= 60 && stopover.stay_minutes % 60 === 0 ? `${stopover.stay_minutes / 60}H` : `${stopover.stay_minutes}M`} AT {stopover.stop_name}
+                          {stopover.stop_name_kn ? ` (${stopover.stop_name_kn})` : ''}
+                        </span>
+                        <span className="font-mono-code" style={{ borderRadius: 6, background: 'rgba(124,58,237,0.14)', color: '#5B21B6', padding: '2px 8px', fontSize: 10.5, fontWeight: 700 }}>
+                          {stopover.arrival_time ? `Arr ${formatDisplayTime(stopover.arrival_time)} · ` : ''}
+                          {stopover.next_departure_time ? `Next bus at ${formatDisplayTime(stopover.next_departure_time)}` : 'Stopover'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : isTransferLeg && xferName ? (
                 <div style={{ margin: '14px 0', borderRadius: 12, border: '2px dashed rgba(217,119,6,0.55)', background: '#FFFBEB', padding: 13 }}>
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
                     <span style={{ width: 32, height: 32, borderRadius: 9, background: '#D97706', color: '#FFF', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
@@ -687,7 +934,7 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                     </div>
                   </div>
                 </div>
-              )}
+              ) : null}
 
               <div style={{ display: 'flex', gap: 14 }}>
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
@@ -753,7 +1000,7 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                         )}
                       </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
                         <span className="font-mono-code" style={{ borderRadius: 6, background: '#14171A', color: tier.tone === 'cobalt' ? '#93C5FD' : '#2DD4BF', padding: '3px 8px', fontSize: 10, fontWeight: 700 }}>
                           {tier.label}
                         </span>
@@ -765,6 +1012,36 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                                 ? legFare.amount_display
                                 : 'Fare N/A'}
                           </span>
+                        )}
+                        {onOpenConductorCard && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenConductorCard({
+                                segment: seg,
+                                legFare,
+                                legIndex: segIdx,
+                                isTransferCovered: activeRoute.fare?.ticket_model === 'single_transfer_ticket',
+                              })
+                            }
+                            className="font-mono-code"
+                            style={{
+                              borderRadius: 8,
+                              border: '1px solid #14171A',
+                              background: '#FFFFFF',
+                              color: '#111315',
+                              padding: '3px 9px',
+                              fontSize: 10.5,
+                              fontWeight: 700,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <Ticket size={12} color="#E05A2B" />
+                            <span>Show Conductor Card</span>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -900,8 +1177,68 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
           );
         })}
 
-        {/* Demo Stop Walkthrough Controls (Preserved Existing Feature) */}
+        {/* Demo Stop Walkthrough & Live GPS Controls */}
         <div style={{ marginTop: 18, borderTop: '1px solid #E6E2D8', paddingTop: 16 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
+            <span className="font-mono-code" style={{ fontSize: 10.5, fontWeight: 700, color: '#4A5056' }}>
+              {trackingMode === 'gps' ? 'LIVE DEVICE GPS & STOP ALERTS' : 'JOURNEY TRACKING MODE'}
+            </span>
+            {onChangeTrackingMode && (
+              <div className="lang-pill-switch" role="group" aria-label="Journey tracking mode">
+                <button
+                  type="button"
+                  onClick={() => onChangeTrackingMode('simulated')}
+                  className={trackingMode === 'simulated' ? 'lang-pill-btn active' : 'lang-pill-btn'}
+                  aria-pressed={trackingMode === 'simulated'}
+                  style={{ padding: '4px 10px', fontSize: 11 }}
+                >
+                  Simulated
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeTrackingMode('gps')}
+                  className={trackingMode === 'gps' ? 'lang-pill-btn active' : 'lang-pill-btn'}
+                  aria-pressed={trackingMode === 'gps'}
+                  style={{ padding: '4px 10px', fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                >
+                  <LocateFixed size={11} />
+                  <span>Live GPS</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {gpsAlert && (
+            <div
+              className="notice-banner"
+              style={{
+                marginBottom: 10,
+                borderColor: gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#D97706' : '#0F766E',
+                background: gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#FFFBEB' : '#F0FDFA',
+                color: '#111315',
+              }}
+            >
+              <AlertTriangle size={15} color={gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#D97706' : '#0F766E'} style={{ flexShrink: 0 }} />
+              <span style={{ flex: 1 }}>{gpsAlert.message}</span>
+              {(gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route') && onTriggerOvershootRecovery && (
+                <button
+                  type="button"
+                  onClick={() => onTriggerOvershootRecovery(gpsAlert.suggestedRecoveryStop || gpsAlert.stopName)}
+                  className="notice-action-btn"
+                >
+                  Reroute now
+                </button>
+              )}
+            </div>
+          )}
+
+          {gpsError && (
+            <div className="error-banner" style={{ marginBottom: 10 }}>
+              <AlertCircle size={15} />
+              <span>{gpsError}</span>
+            </div>
+          )}
+
           {!activeJourney ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {journeyCompleted && (
@@ -923,7 +1260,7 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                     <CheckCircle2 size={15} />
                     <span>
-                      Arrived at {activeRoute.stops[activeRoute.stops.length - 1]} · Journey simulation complete
+                      Arrived at {activeRoute.stops[activeRoute.stops.length - 1]} · {trackingMode === 'gps' ? 'Live GPS complete' : 'Journey simulation complete'}
                     </span>
                   </span>
                   <span className="font-mono-code" style={{ fontSize: 11 }}>
@@ -937,14 +1274,18 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                 onClick={onStartJourney}
                 style={{ width: '100%', padding: '12px 16px', fontSize: 13.5 }}
               >
-                <Play size={15} fill="currentColor" />
-                <span>Start demo journey</span>
+                {trackingMode === 'gps' ? <LocateFixed size={15} /> : <Play size={15} fill="currentColor" />}
+                <span>{trackingMode === 'gps' ? 'Start Live GPS tracking' : 'Start demo journey'}</span>
               </button>
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, borderRadius: 12, border: '1px solid #E6E2D8', background: '#FAF8F4', padding: 13 }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 6, fontSize: 11.5, color: '#4A5056' }}>
-                <span>Journey simulation · Simulated stop walkthrough (not live GPS)</span>
+                <span>
+                  {trackingMode === 'gps'
+                    ? (gpsStatusText || 'Live GPS tracking active (phone or laptop)')
+                    : 'Journey simulation · Simulated stop walkthrough (not live GPS)'}
+                </span>
                 <strong className="font-mono-code" style={{ color: '#111315' }}>
                   Stop {stopIndex + 1} of {activeRoute.stops.length}
                 </strong>
@@ -962,23 +1303,35 @@ export const JourneySchematicCard: React.FC<JourneySchematicCardProps> = ({
                   style={{
                     height: '100%',
                     borderRadius: 99,
-                    background: '#D97706',
+                    background: trackingMode === 'gps' ? '#0F766E' : '#D97706',
                     width: `${(stopIndex / Math.max(1, activeRoute.stops.length - 1)) * 100}%`,
                     transition: 'width 0.25s ease',
                   }}
                 />
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                <button
-                  type="button"
-                  className="cta-terracotta start-button"
-                  onClick={onAdvanceStop}
-                  aria-busy={isAnimating}
-                  style={{ flex: '1 1 180px', padding: '10px 14px', fontSize: 12.5 }}
-                >
-                  <span>Simulate next stop</span>
-                  <ArrowRight size={14} />
-                </button>
+                {trackingMode === 'gps' ? (
+                  <button
+                    type="button"
+                    className="cta-terracotta start-button"
+                    onClick={onStartJourney}
+                    style={{ flex: '1 1 180px', padding: '10px 14px', fontSize: 12.5, background: '#14171A' }}
+                  >
+                    <LocateFixed size={14} />
+                    <span>Stop Live GPS</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="cta-terracotta start-button"
+                    onClick={onAdvanceStop}
+                    aria-busy={isAnimating}
+                    style={{ flex: '1 1 180px', padding: '10px 14px', fontSize: 12.5 }}
+                  >
+                    <span>Simulate next stop</span>
+                    <ArrowRight size={14} />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="missed-button"

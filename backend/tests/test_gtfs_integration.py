@@ -1707,6 +1707,182 @@ SH_NODIST,12.8900,77.5000,8,
         self.assertTrue(geox["legs"][1]["is_approximate"])
         self.assertTrue(geox["has_approximate_leg"])
 
+    def test_plan_multi_chaining_ambiguity_and_last_bus_warning(self) -> None:
+        files = _base_fixture_files()
+        files["stops.txt"] = """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,location_type,parent_station,platform_code
+M_ORG,101,Kengeri Hub,12.9000,77.4800,,,
+M_VIA1_A,102,Jayanagara,12.9250,77.5800,,,P1
+M_VIA1_B,103,Jayanagara,12.9255,77.5805,,,P2
+M_VIA2,104,Silk Board,12.9170,77.6230,,,
+M_DEST,105,Banashankari,12.9150,77.5730,,,
+"""
+        files["translations.txt"] = """
+table_name,field_name,record_id,language,translation
+stops,stop_name,M_ORG,kn,ಕೆಂಗೇರಿ
+stops,stop_name,M_VIA1_A,kn,ಜಯನಗರ
+stops,stop_name,M_DEST,kn,ಬನಶಂಕರಿ
+"""
+        files["routes.txt"] = """
+route_id,agency_id,route_short_name,route_long_name,route_type
+R_M1,BMTC,401K,Kengeri to Jayanagara,3
+R_M2,BMTC,215,Jayanagara to Silk Board,3
+R_M3,BMTC,500D,Silk Board to Banashankari,3
+"""
+        files["trips.txt"] = """
+route_id,service_id,trip_id,trip_headsign,direction_id
+R_M1,WKDAY,TM1_1,Jayanagara,0
+R_M1,WKDAY,TM1_B,Jayanagara,1
+R_M2,WKDAY,TM2_EARLY,Silk Board,0
+R_M2,WKDAY,TM2_LATE,Silk Board,0
+R_M3,WKDAY,TM3_OK,Banashankari,0
+R_M3,WKDAY,TM3_LAST,Banashankari,0
+"""
+        files["stop_times.txt"] = """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+TM1_1,10:00:00,10:00:00,M_ORG,1,0,0
+TM1_1,10:25:00,10:25:00,M_VIA1_A,2,0,0
+TM1_B,09:00:00,09:00:00,M_VIA1_B,1,0,0
+TM1_B,09:20:00,09:20:00,M_ORG,2,0,0
+TM2_EARLY,11:30:00,11:30:00,M_VIA1_A,1,0,0
+TM2_EARLY,12:00:00,12:00:00,M_VIA2,2,0,0
+TM2_LATE,20:00:00,20:00:00,M_VIA1_A,1,0,0
+TM2_LATE,20:30:00,20:30:00,M_VIA2,2,0,0
+TM3_OK,13:00:00,13:00:00,M_VIA2,1,0,0
+TM3_OK,13:20:00,13:20:00,M_DEST,2,0,0
+TM3_LAST,21:30:00,21:30:00,M_VIA2,1,0,0
+TM3_LAST,21:55:00,21:55:00,M_DEST,2,0,0
+"""
+        files["fare_attributes.txt"] = """
+fare_id,price,currency_type,payment_method,transfers
+F15,15.00,INR,0,0
+F20,20.00,INR,0,0
+F25,25.00,INR,0,0
+"""
+        files["fare_rules.txt"] = """
+fare_id,route_id,origin_id,destination_id,contains_id
+F15,R_M1,,,
+F20,R_M2,,,
+F25,R_M3,,,
+"""
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        # 1. Ambiguous via stop returns 409 with structured via_candidates & resolved endpoints.
+        st_amb, amb = call_api(
+            app,
+            "POST",
+            "/api/plan-multi",
+            json_body={
+                "origin": "Kengeri Hub",
+                "via_stops": [{"stop": "Jayanagara", "stay_minutes": 60}],
+                "destination": "Banashankari",
+                "service_date": "2026-11-28",
+                "departure_time": "09:50",
+            },
+        )
+        self.assertEqual(st_amb, 409)
+        detail = amb["detail"]
+        self.assertEqual(detail["code"], "AMBIGUOUS_STOP")
+        self.assertEqual(detail["resolved_origin"]["stop_id"], "M_ORG")
+        self.assertEqual(detail["resolved_destination"]["stop_id"], "M_DEST")
+        self.assertEqual(len(detail["via_candidates"]), 1)
+        self.assertEqual(detail["via_candidates"][0]["via_index"], 0)
+        self.assertEqual({c["stop_id"] for c in detail["via_candidates"][0]["candidates"]}, {"M_VIA1_A", "M_VIA1_B"})
+
+        # 2. Resolved multi-stop chaining across 2 via stops with dwell times (10:00 -> 10:25 + 60m -> 11:30 -> 12:00 + 45m -> 13:00 -> 13:20).
+        st_ok, ok_res = call_api(
+            app,
+            "POST",
+            "/api/plan-multi",
+            json_body={
+                "origin_stop_id": "M_ORG",
+                "via_stops": [
+                    {"stop_id": "M_VIA1_A", "stay_minutes": 60},
+                    {"stop_id": "M_VIA2", "stay_minutes": 45},
+                ],
+                "destination_stop_id": "M_DEST",
+                "service_date": "2026-11-28",
+                "departure_time": "09:50",
+            },
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertIsNone(ok_res.get("last_bus_warning"))
+        route = ok_res["routes"][0]
+        self.assertTrue(route["is_multi_stop"])
+        self.assertEqual(route["total_stay_minutes"], 105)
+        self.assertEqual(route["ride_minutes"], 75)  # 25 + 30 + 20
+        self.assertEqual(route["scheduled_duration_minutes"], 200)  # 10:00 -> 13:20
+        self.assertEqual(len(route["via_stopovers"]), 2)
+        self.assertEqual(route["via_stopovers"][0]["stop_name"], "Jayanagara")
+        self.assertEqual(route["via_stopovers"][0]["stay_minutes"], 60)
+        self.assertEqual(route["via_stopovers"][1]["stop_name"], "Silk Board")
+        self.assertEqual(route["fare"]["total_paise"], 6000)  # 15 + 20 + 25 = Rs 60
+        self.assertEqual(route["fare"]["total_display"], "₹60")
+
+        # 3. Late-night last-bus warning (200 OK with last_bus_warning when stay lands on final 21:30 trip).
+        st_late, late_res = call_api(
+            app,
+            "POST",
+            "/api/plan-multi",
+            json_body={
+                "origin_stop_id": "M_ORG",
+                "via_stops": [
+                    {"stop_id": "M_VIA1_A", "stay_minutes": 560},  # 10:25 + 560m = 19:45 -> 20:00..20:30
+                    {"stop_id": "M_VIA2", "stay_minutes": 45},     # 20:30 + 45m = 21:15 -> 21:30 (last bus!)
+                ],
+                "destination_stop_id": "M_DEST",
+                "service_date": "2026-11-28",
+                "departure_time": "09:50",
+            },
+        )
+        self.assertEqual(st_late, 200)
+        self.assertIsNotNone(late_res.get("last_bus_warning"))
+        self.assertEqual(late_res["last_bus_warning"]["code"], "LAST_BUS_OF_DAY")
+        self.assertEqual(late_res["last_bus_warning"]["last_departure_time"], "21:30")
+        self.assertTrue(bool(late_res["last_bus_warning"]["latest_safe_leave_by"]))
+
+        # 4. Stay pushes leg past last bus (10:25 + 660m = 21:25, last bus M_VIA1_A -> M_VIA2 is 20:00) -> 404 with last_bus_warning.
+        st_past, past_res = call_api(
+            app,
+            "POST",
+            "/api/plan-multi",
+            json_body={
+                "origin_stop_id": "M_ORG",
+                "via_stops": [{"stop_id": "M_VIA1_A", "stay_minutes": 660}],
+                "destination_stop_id": "M_VIA2",
+                "service_date": "2026-11-28",
+                "departure_time": "09:50",
+            },
+        )
+        self.assertEqual(st_past, 404)
+        past_warn = past_res["detail"]["last_bus_warning"]
+        self.assertEqual(past_warn["code"], "PAST_LAST_BUS")
+        self.assertEqual(past_warn["last_departure_time"], "20:00")
+        self.assertEqual(past_warn["stop_name"], "Jayanagara")
+        self.assertTrue(bool(past_warn["latest_safe_leave_by"]))
+
+        # 5. Enforcing max 3 via_stops rejects 4 via stops with 422.
+        st_max, _ = call_api(
+            app,
+            "POST",
+            "/api/plan-multi",
+            json_body={
+                "origin_stop_id": "M_ORG",
+                "via_stops": [
+                    {"stop_id": "M_VIA1_A", "stay_minutes": 15},
+                    {"stop_id": "M_VIA2", "stay_minutes": 15},
+                    {"stop_id": "M_VIA1_A", "stay_minutes": 15},
+                    {"stop_id": "M_VIA2", "stay_minutes": 15},
+                ],
+                "destination_stop_id": "M_DEST",
+                "service_date": "2026-11-28",
+                "departure_time": "09:50",
+            },
+        )
+        self.assertEqual(st_max, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

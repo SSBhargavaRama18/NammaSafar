@@ -20,6 +20,7 @@ from app.gtfs_planner import (
     get_gtfs_health,
     list_locations,
     plan_journey,
+    plan_multi_journey,
     require_db,
     search_stops,
 )
@@ -30,6 +31,22 @@ LOGGER = logging.getLogger("namma_safar.api")
 class PlanRequest(BaseModel):
     origin: Optional[str] = Field(default=None, max_length=120)
     origin_stop_id: Optional[str] = Field(default=None, max_length=120)
+    destination: Optional[str] = Field(default=None, max_length=120)
+    destination_stop_id: Optional[str] = Field(default=None, max_length=120)
+    service_date: Optional[str] = Field(default=None, max_length=20)
+    departure_time: Optional[str] = Field(default=None, max_length=20)
+
+
+class ViaStopRequest(BaseModel):
+    stop: Optional[str] = Field(default=None, max_length=120)
+    stop_id: Optional[str] = Field(default=None, max_length=120)
+    stay_minutes: int = Field(default=30, ge=0, le=720)
+
+
+class MultiPlanRequest(BaseModel):
+    origin: Optional[str] = Field(default=None, max_length=120)
+    origin_stop_id: Optional[str] = Field(default=None, max_length=120)
+    via_stops: list[ViaStopRequest] = Field(min_length=1, max_length=3)
     destination: Optional[str] = Field(default=None, max_length=120)
     destination_stop_id: Optional[str] = Field(default=None, max_length=120)
     service_date: Optional[str] = Field(default=None, max_length=20)
@@ -63,7 +80,7 @@ class GeometryLegRequest(BaseModel):
 
 class RouteGeometryRequest(BaseModel):
     route_id: Optional[str] = Field(default=None, max_length=240)
-    legs: list[GeometryLegRequest] = Field(min_length=1, max_length=5)
+    legs: list[GeometryLegRequest] = Field(min_length=1, max_length=12)
 
 
 def _resolve_db_path(app_instance: FastAPI) -> Path:
@@ -225,6 +242,28 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
                 service_date=request.service_date,
                 departure_time=request.departure_time,
                 is_recovery=False,
+            )
+        except PlannerError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
+        finally:
+            conn.close()
+
+    @application.post("/api/plan-multi")
+    def plan_multi(request: MultiPlanRequest):
+        try:
+            conn, _ = require_db(_resolve_db_path(application))
+        except PlannerError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
+        try:
+            return plan_multi_journey(
+                conn,
+                origin_query=request.origin,
+                via_stops=[v.model_dump() for v in request.via_stops],
+                destination_query=request.destination,
+                origin_stop_id=request.origin_stop_id,
+                destination_stop_id=request.destination_stop_id,
+                service_date=request.service_date,
+                departure_time=request.departure_time,
             )
         except PlannerError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc

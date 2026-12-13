@@ -23,8 +23,9 @@ backend/data/gtfs/*.db*
 backend/data/gtfs/*.tmp*
 backend/data/gtfs/*.part
 
-# OS / editor
+# OS / editor / logs
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+*.log

@@ -8,8 +8,10 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Compass,
   Footprints,
+  LocateFixed,
   MapPin,
   Maximize2,
   Navigation,
@@ -19,10 +21,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  GpsAlertBanner,
   Language,
   RouteGeometryResponse,
   RouteOption,
   SimulationSnapshot,
+  TrackingMode,
+  UserLocationPoint,
 } from '../types/transit';
 import {
   buildRouteTimeline,
@@ -42,6 +47,13 @@ export type SharedMapSimulationProps = {
   journeyCompleted: boolean;
   stopIndex: number;
   isAnimating: boolean;
+  trackingMode?: TrackingMode;
+  onChangeTrackingMode?: (mode: TrackingMode) => void;
+  gpsStatusText?: string;
+  gpsError?: string;
+  gpsAlert?: GpsAlertBanner | null;
+  onTriggerOvershootRecovery?: (stopName: string) => void;
+  userLocation?: UserLocationPoint | null;
   getSimulationSnapshot: () => SimulationSnapshot;
   subscribeSimulation: (listener: (snap: SimulationSnapshot) => void) => () => void;
   onStartJourney: () => void;
@@ -105,9 +117,24 @@ function escapeHtml(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function makeEndpointIcon(kind: 'origin' | 'destination' | 'transfer', label?: string): L.DivIcon {
-  const color = kind === 'origin' ? '#0F766E' : kind === 'destination' ? '#E05A2B' : '#D97706';
-  const shortTag = label || (kind === 'origin' ? 'BOARD' : kind === 'destination' ? 'DEST' : 'XFER');
+function makeEndpointIcon(kind: 'origin' | 'destination' | 'transfer' | 'stopover', label?: string): L.DivIcon {
+  const color =
+    kind === 'origin'
+      ? '#0F766E'
+      : kind === 'destination'
+        ? '#E05A2B'
+        : kind === 'stopover'
+          ? '#7C3AED'
+          : '#D97706';
+  const shortTag =
+    label ||
+    (kind === 'origin'
+      ? 'BOARD'
+      : kind === 'destination'
+        ? 'DEST'
+        : kind === 'stopover'
+          ? 'STOPOVER'
+          : 'XFER');
   return L.divIcon({
     className: 'ns-map-div-icon',
     iconSize: [24, 24],
@@ -144,6 +171,15 @@ function makeVehicleIcon(mode: 'bus' | 'walk', busNumber: string): L.DivIcon {
   });
 }
 
+function makeUserLocationIcon(): L.DivIcon {
+  return L.divIcon({
+    className: 'ns-map-div-icon',
+    iconSize: [24, 24],
+    iconAnchor: [12, 12],
+    html: '<div class="ns-user-loc-pin" title="Your current location"><span class="ns-user-loc-pulse"></span><span class="ns-user-loc-core"></span></div>',
+  });
+}
+
 function getLegColor(legIdx: number, isAcOrVajra: boolean): string {
   if (isAcOrVajra) return '#1D4ED8';
   if (legIdx === 0) return '#0F766E';
@@ -157,6 +193,8 @@ type LeafletCanvasProps = {
   viewMode: 'full' | 'follow';
   stopIndex: number;
   activeJourney: boolean;
+  userLocation?: UserLocationPoint | null;
+  focusUserSeq?: number;
   getSimulationSnapshot: () => SimulationSnapshot;
   subscribeSimulation: (listener: (snap: SimulationSnapshot) => void) => () => void;
   mapRole: 'preview' | 'expanded';
@@ -170,6 +208,8 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
   viewMode,
   stopIndex,
   activeJourney,
+  userLocation = null,
+  focusUserSeq = 0,
   getSimulationSnapshot,
   subscribeSimulation,
   mapRole,
@@ -180,6 +220,7 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
   const mapRef = useRef<L.Map | null>(null);
   const routeGroupRef = useRef<L.LayerGroup | null>(null);
   const stopsGroupRef = useRef<L.LayerGroup | null>(null);
+  const userGroupRef = useRef<L.LayerGroup | null>(null);
   const busGroupRef = useRef<L.LayerGroup | null>(null);
   const busMarkerRef = useRef<L.Marker | null>(null);
   const lastVehicleVisualRef = useRef<string>('');
@@ -312,11 +353,13 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
 
     const routeGroup = L.layerGroup().addTo(map);
     const stopsGroup = L.layerGroup().addTo(map);
+    const userGroup = L.layerGroup().addTo(map);
     const busGroup = L.layerGroup().addTo(map);
 
     mapRef.current = map;
     routeGroupRef.current = routeGroup;
     stopsGroupRef.current = stopsGroup;
+    userGroupRef.current = userGroup;
     busGroupRef.current = busGroup;
 
     // Force Leaflet size invalidation once laid out (important inside modal transitions).
@@ -367,6 +410,7 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
       lastVehicleVisualRef.current = '';
       routeGroup.clearLayers();
       stopsGroup.clearLayers();
+      userGroup.clearLayers();
       busGroup.clearLayers();
       try {
         map.stop();
@@ -377,6 +421,7 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
       mapRef.current = null;
       routeGroupRef.current = null;
       stopsGroupRef.current = null;
+      userGroupRef.current = null;
       busGroupRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -449,7 +494,7 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
     timeline.stops.forEach((st, idx) => {
       if (st.lat == null || st.lon == null) return;
       const isEndpointOrTransfer =
-        st.isOrigin || st.isDestination || st.isTransferAlight || st.isTransferBoard;
+        st.isOrigin || st.isDestination || st.isTransferAlight || st.isTransferBoard || st.isStopover;
       const isCurr = idx === currIdx;
       const isNext = idx === currIdx + 1 || idx === currIdx + 2;
 
@@ -458,7 +503,9 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
           ? 'origin'
           : st.isDestination
             ? 'destination'
-            : 'transfer';
+            : st.isStopover
+              ? 'stopover'
+              : 'transfer';
         const marker = L.marker([st.lat, st.lon], {
           icon: makeEndpointIcon(pinKind, st.stopName),
           zIndexOffset: st.isDestination ? 700 : 650,
@@ -467,18 +514,20 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
           ? `Board Bus ${st.busNumber}`
           : st.isDestination
             ? 'Destination'
-            : st.transferNote || 'Transfer';
+            : st.isStopover
+              ? `Stopover (${st.stayMinutes ?? 30}m stay)`
+              : st.transferNote || 'Transfer';
         const tooltipHtml = `<strong>${escapeHtml(labelPrefix)}</strong><br/>${escapeHtml(st.stopName)}`;
         const showPermanentLabel =
           viewMode === 'full'
             ? true
-            : isCurr || isNext || st.isTransferAlight || st.isTransferBoard;
+            : isCurr || isNext || st.isTransferAlight || st.isTransferBoard || st.isStopover;
         if (showPermanentLabel) {
           marker.bindTooltip(tooltipHtml, {
             direction: st.isDestination ? 'bottom' : 'top',
             offset: st.isDestination ? [0, 8] : [0, -8],
-            permanent: interactive || st.isOrigin || st.isDestination || st.isTransferAlight,
-            className: `ns-map-tooltip ${pinKind}`,
+            permanent: interactive || st.isOrigin || st.isDestination || st.isTransferAlight || st.isStopover,
+            className: `ns-map-tooltip ${pinKind === 'stopover' ? 'transfer' : pinKind}`,
           });
         }
         marker.addTo(stopsGroup);
@@ -528,6 +577,45 @@ const LeafletRouteCanvas: React.FC<LeafletCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeline, viewMode, stopIndex, activeJourney, interactive]);
 
+  // Render exact user current location icon + accuracy circle cleanly on its own layer.
+  useEffect(() => {
+    const userGroup = userGroupRef.current;
+    if (!userGroup) return;
+    userGroup.clearLayers();
+    if (!userLocation) return;
+
+    const radiusM = Math.min(Math.max(userLocation.accuracy ?? 25, 12), 400);
+    L.circle([userLocation.lat, userLocation.lng], {
+      radius: radiusM,
+      color: '#2563EB',
+      weight: 1.5,
+      opacity: 0.45,
+      fillColor: '#3B82F6',
+      fillOpacity: 0.14,
+      interactive: false,
+    }).addTo(userGroup);
+
+    const accLabel = userLocation.accuracy != null ? ` (±${Math.round(userLocation.accuracy)}m)` : '';
+    const userMarker = L.marker([userLocation.lat, userLocation.lng], {
+      icon: makeUserLocationIcon(),
+      zIndexOffset: 950,
+    });
+    userMarker.bindTooltip(`<strong>Your location</strong>${accLabel}`, {
+      direction: 'top',
+      offset: [0, -10],
+      permanent: interactive,
+      className: 'ns-map-tooltip',
+    });
+    userMarker.addTo(userGroup);
+  }, [userLocation, interactive]);
+
+  // Center map on user's location when "My location" button is clicked in expanded map.
+  useEffect(() => {
+    if (!focusUserSeq || !userLocation || !mapRef.current) return;
+    mapRef.current.setView([userLocation.lat, userLocation.lng], 16, { animate: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusUserSeq]);
+
   // Subscribe to shared rAF animation ticks cleanly without React re-renders.
   useEffect(() => {
     const unsubscribe = subscribeSimulation((snap) => {
@@ -562,6 +650,8 @@ export const RouteMapPreview: React.FC<RouteMapPreviewProps> = ({
   journeyCompleted,
   stopIndex,
   isAnimating,
+  trackingMode = 'simulated',
+  userLocation = null,
   getSimulationSnapshot,
   subscribeSimulation,
   onOpenExpanded,
@@ -576,14 +666,15 @@ export const RouteMapPreview: React.FC<RouteMapPreviewProps> = ({
     timeline.hasApproximateLeg ||
     (!geometry && geometryStatus !== 'loading');
   const displayStop = timeline.stops[Math.max(0, Math.min(timeline.stops.length - 1, stopIndex))];
+  const hasStopovers = Boolean(route.via_stopovers && route.via_stopovers.length > 0);
 
   return (
     <div className="ns-map-preview-card" data-testid="route-map-preview">
       <div className="ns-map-preview-header">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 7, minWidth: 0 }}>
           <span className="font-mono-code ns-sim-badge">
-            <Compass size={12} />
-            <span>Journey simulation</span>
+            {trackingMode === 'gps' ? <LocateFixed size={12} /> : <Compass size={12} />}
+            <span>{trackingMode === 'gps' ? 'Live GPS tracking' : 'Journey simulation'}</span>
           </span>
 
           {geometryStatus === 'loading' ? (
@@ -636,6 +727,7 @@ export const RouteMapPreview: React.FC<RouteMapPreviewProps> = ({
           viewMode="full"
           stopIndex={stopIndex}
           activeJourney={activeJourney}
+          userLocation={userLocation}
           getSimulationSnapshot={getSimulationSnapshot}
           subscribeSimulation={subscribeSimulation}
           mapRole="preview"
@@ -658,9 +750,14 @@ export const RouteMapPreview: React.FC<RouteMapPreviewProps> = ({
         <span>
           <i style={{ background: '#0F766E' }} /> Boarding / Leg 1
         </span>
-        {route.transfer_count > 0 && (
+        {route.segments.length > 1 && (
           <span>
-            <i style={{ background: '#D97706' }} /> Transfer / Leg 2
+            <i style={{ background: '#D97706' }} /> {hasStopovers ? 'Leg 2' : 'Transfer / Leg 2'}
+          </span>
+        )}
+        {hasStopovers && (
+          <span>
+            <i style={{ background: '#7C3AED' }} /> Stopover
           </span>
         )}
         {timeline.walkingConnectors.length > 0 && (
@@ -671,6 +768,11 @@ export const RouteMapPreview: React.FC<RouteMapPreviewProps> = ({
         <span>
           <i style={{ background: '#E05A2B' }} /> Destination
         </span>
+        {userLocation && (
+          <span>
+            <i style={{ background: '#2563EB' }} /> Your location
+          </span>
+        )}
       </div>
     </div>
   );
@@ -697,6 +799,13 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
   journeyCompleted,
   stopIndex,
   isAnimating,
+  trackingMode = 'simulated',
+  onChangeTrackingMode,
+  gpsStatusText = '',
+  gpsError = '',
+  gpsAlert = null,
+  onTriggerOvershootRecovery,
+  userLocation = null,
   getSimulationSnapshot,
   subscribeSimulation,
   onStartJourney,
@@ -708,6 +817,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
   onStopSpeaking,
 }) => {
   const [viewMode, setViewMode] = useState<'full' | 'follow'>('full');
+  const [focusUserSeq, setFocusUserSeq] = useState(0);
   const [mobileStopsOpen, setMobileStopsOpen] = useState(false);
   const [mobileViewportH, setMobileViewportH] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerHeight : 800,
@@ -822,8 +932,8 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
               <span className="font-mono-code ns-sim-badge">
-                <Compass size={12} />
-                <span>Journey simulation</span>
+                {trackingMode === 'gps' ? <LocateFixed size={12} /> : <Compass size={12} />}
+                <span>{trackingMode === 'gps' ? 'Live GPS tracking' : 'Journey simulation'}</span>
               </span>
               {isApprox ? (
                 <span className="font-mono-code ns-geo-chip approx">
@@ -873,6 +983,19 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               </button>
             </div>
 
+            {userLocation && (
+              <button
+                type="button"
+                onClick={() => setFocusUserSeq((n) => n + 1)}
+                className="ns-expand-map-btn"
+                title="Center map on your current location"
+                style={{ borderColor: 'rgba(37, 99, 235, 0.35)', color: '#1D4ED8' }}
+              >
+                <LocateFixed size={13} />
+                <span>My location</span>
+              </button>
+            )}
+
             <button
               ref={closeBtnRef}
               type="button"
@@ -895,6 +1018,8 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               viewMode={viewMode}
               stopIndex={stopIndex}
               activeJourney={activeJourney}
+              userLocation={userLocation}
+              focusUserSeq={focusUserSeq}
               getSimulationSnapshot={getSimulationSnapshot}
               subscribeSimulation={subscribeSimulation}
               mapRole="expanded"
@@ -902,7 +1027,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               onTileIssueChange={setTileErrors}
             />
 
-            {/* Readable HUD + Simulation Controls */}
+            {/* Readable HUD + Simulation / Live GPS Controls */}
             <div className="ns-sim-hud">
               <div className="ns-sim-hud-top">
                 <div style={{ minWidth: 0 }}>
@@ -910,6 +1035,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
                     Stop {boundedIdx + 1} of {totalStops}
                     {currentStop?.busNumber ? ` · Bus ${currentStop.busNumber}` : ''}
                     {isAnimating && upcomingTrans?.kind === 'walk' ? ' · Walking transfer' : ''}
+                    {trackingMode === 'gps' && activeJourney ? ' · LIVE GPS' : ''}
                   </div>
                   <div style={{ fontSize: 13.5, marginTop: 3, color: '#111315', overflowWrap: 'anywhere' }}>
                     <span style={{ color: '#4A5056' }}>{loc.currentLabel}: </span>
@@ -934,13 +1060,73 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
                   </div>
                 </div>
 
-                {journeyCompleted && (
-                  <span className="font-mono-code ns-arrived-chip">
-                    <CheckCircle2 size={14} />
-                    <span>Arrived · Simulation ended</span>
-                  </span>
-                )}
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                  {onChangeTrackingMode && (
+                    <div className="lang-pill-switch" role="group" aria-label="Tracking mode">
+                      <button
+                        type="button"
+                        onClick={() => onChangeTrackingMode('simulated')}
+                        className={trackingMode === 'simulated' ? 'lang-pill-btn active' : 'lang-pill-btn'}
+                        aria-pressed={trackingMode === 'simulated'}
+                        style={{ padding: '4px 9px', fontSize: 11 }}
+                      >
+                        Simulated
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangeTrackingMode('gps')}
+                        className={trackingMode === 'gps' ? 'lang-pill-btn active' : 'lang-pill-btn'}
+                        aria-pressed={trackingMode === 'gps'}
+                        style={{ padding: '4px 9px', fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      >
+                        <LocateFixed size={11} />
+                        <span>Live GPS</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {journeyCompleted && (
+                    <span className="font-mono-code ns-arrived-chip">
+                      <CheckCircle2 size={14} />
+                      <span>{trackingMode === 'gps' ? 'Arrived · GPS ended' : 'Arrived · Simulation ended'}</span>
+                    </span>
+                  )}
+                </div>
               </div>
+
+              {gpsAlert && (
+                <div
+                  className={gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? 'notice-banner' : 'notice-banner'}
+                  style={{
+                    marginTop: 0,
+                    borderColor: gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#D97706' : '#0F766E',
+                    background: gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#FFFBEB' : '#F0FDFA',
+                    color: '#111315',
+                  }}
+                >
+                  <AlertTriangle size={15} color={gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#D97706' : '#0F766E'} style={{ flexShrink: 0 }} />
+                  <span style={{ flex: 1, fontSize: 12 }}>{gpsAlert.message}</span>
+                  {(gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route') && onTriggerOvershootRecovery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onTriggerOvershootRecovery(gpsAlert.suggestedRecoveryStop || gpsAlert.stopName);
+                      }}
+                      className="notice-action-btn"
+                    >
+                      Reroute now
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {gpsError && (
+                <div className="error-banner" style={{ marginTop: 0, fontSize: 12 }}>
+                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  <span>{gpsError}</span>
+                </div>
+              )}
 
               <div style={{ height: 6, borderRadius: 99, background: '#E6E2D8', overflow: 'hidden' }}>
                 <div
@@ -956,7 +1142,23 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               </div>
 
               <div className="ns-sim-actions-row" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                {!activeJourney ? (
+                {trackingMode === 'gps' ? (
+                  <button
+                    type="button"
+                    className="cta-terracotta"
+                    onClick={onStartJourney}
+                    style={{
+                      flex: '1 1 190px',
+                      padding: '10px 15px',
+                      fontSize: 13,
+                      minHeight: isMobile ? 44 : undefined,
+                      background: activeJourney ? '#14171A' : '#E05A2B',
+                    }}
+                  >
+                    <LocateFixed size={14} />
+                    <span>{activeJourney ? 'Stop Live GPS' : 'Start Live GPS'}</span>
+                  </button>
+                ) : !activeJourney ? (
                   <button
                     type="button"
                     className="cta-terracotta"
@@ -1026,7 +1228,7 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               </div>
 
               <div className="font-mono-code" style={{ fontSize: 10.5, color: '#787F87' }}>
-                {loc.simHint}
+                {trackingMode === 'gps' ? (gpsStatusText || 'Live device GPS (phone or laptop) · >=80m fixes filtered') : loc.simHint}
               </div>
             </div>
           </div>
@@ -1060,11 +1262,19 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
               {route.segments.map((seg, segIdx) => {
                 const legTimeline = timeline.legs[segIdx];
                 const xfer = getTransferForGap(route, segIdx);
+                const stopover = route.via_stopovers?.find((v) => v.segment_index_after === segIdx);
                 const legStops = seg.stops || [];
                 const busNum = seg.route_short_name || seg.line_name;
                 return (
                   <div key={`${seg.line_id}-${segIdx}`} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {segIdx > 0 && xfer && (
+                    {segIdx > 0 && stopover ? (
+                      <div className="ns-map-drawer-xfer font-mono-code" style={{ borderColor: 'rgba(124,58,237,0.35)', background: '#F5F3FF', color: '#5B21B6' }}>
+                        <Clock size={13} color="#7C3AED" />
+                        <span>
+                          Stopover: Stay {stopover.stay_minutes}m at {stopover.stop_name}
+                        </span>
+                      </div>
+                    ) : segIdx > 0 && xfer ? (
                       <div className="ns-map-drawer-xfer font-mono-code">
                         <Footprints size={13} color="#B45309" />
                         <span>
@@ -1073,12 +1283,12 @@ export const ExpandedRouteMapModal: React.FC<ExpandedRouteMapModalProps> = ({
                             : `Walk ~${xfer.walk_meters || 0}m: ${xfer.from_stop_name} → ${xfer.to_stop_name}`}
                         </span>
                       </div>
-                    )}
+                    ) : null}
 
                     <div className="ns-map-drawer-leg-pill font-mono-code">
                       <Bus size={13} />
                       <span>
-                        Bus {busNum}
+                        {route.is_multi_stop ? `Leg ${segIdx + 1} · ` : ''}Bus {busNum}
                         {seg.headsign ? ` · Towards ${seg.headsign}` : ''}
                       </span>
                     </div>

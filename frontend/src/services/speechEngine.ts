@@ -147,33 +147,229 @@ function stripTrailingHindiIntent(value: string): string {
   return cur;
 }
 
-export function extractPlacesFromTranscript(transcript: string): { origin: string; destination: string } | null {
+export type ParsedTranscriptViaStop = {
+  stop: string;
+  stayMinutes: number;
+};
+
+export type ParsedTranscriptPlaces = {
+  origin: string;
+  destination: string;
+  viaStops?: ParsedTranscriptViaStop[];
+};
+
+function parseStayDurationMinutes(raw: string): { cleanedStop: string; stayMinutes: number } {
+  let text = cleanSpokenSegment(raw);
+  let stayMinutes = 30;
+
+  // English durations: "for 1 hour", "1.5 hrs", "45 minutes", "half an hour"
+  const halfEn = text.match(/\b(?:for\s+)?half\s+(?:an\s+)?hour\b/i);
+  if (halfEn) {
+    stayMinutes = 30;
+    text = text.replace(halfEn[0], ' ');
+  } else {
+    const enDur = text.match(/\b(?:for\s+|stay\s+|wait\s+)?(\d+(?:\.\d+)?)\s*(hours?|hrs?|hr|minutes?|mins?|min)\b/i);
+    if (enDur) {
+      const val = Number(enDur[1]);
+      const unit = enDur[2].toLowerCase();
+      if (!Number.isNaN(val) && val > 0) {
+        stayMinutes = unit.startsWith('h') ? Math.round(val * 60) : Math.round(val);
+      }
+      text = text.replace(enDur[0], ' ');
+    }
+  }
+
+  // Hindi durations: "1 घंटा", "2 घंटे", "आधा घंटा", "30 मिनट"
+  const halfHi = text.match(/(?:आधा|आधे)\s*घंट[ाे]/u);
+  if (halfHi) {
+    stayMinutes = 30;
+    text = text.replace(halfHi[0], ' ');
+  } else {
+    const hiDur = text.match(/(\d+(?:\.\d+)?)\s*(घंटे|घंटा|घंटों|मिनट)/u);
+    if (hiDur) {
+      const val = Number(hiDur[1]);
+      if (!Number.isNaN(val) && val > 0) {
+        stayMinutes = hiDur[2].startsWith('घंट') ? Math.round(val * 60) : Math.round(val);
+      }
+      text = text.replace(hiDur[0], ' ');
+    }
+  }
+
+  // Kannada durations: "1 ಗಂಟೆ", "30 ನಿಮಿಷ", "ಅರ್ಧ ಗಂಟೆ"
+  const halfKn = text.match(/ಅರ್ಧ\s*ಗಂಟೆ/u);
+  if (halfKn) {
+    stayMinutes = 30;
+    text = text.replace(halfKn[0], ' ');
+  } else {
+    const knDur = text.match(/(\d+(?:\.\d+)?)\s*(ಗಂಟೆಗಳ|ಗಂಟೆ|ನಿಮಿಷಗಳ|ನಿಮಿಷ)/u);
+    if (knDur) {
+      const val = Number(knDur[1]);
+      if (!Number.isNaN(val) && val > 0) {
+        stayMinutes = knDur[2].startsWith('ಗಂಟೆ') ? Math.round(val * 60) : Math.round(val);
+      }
+      text = text.replace(knDur[0], ' ');
+    }
+  }
+
+  const cleanedStop = cleanSpokenSegment(
+    cleanSpokenSegment(text)
+      .replace(/(?:\s+(?:में|पर|के\s+लिए|तक|को|से))$/u, '')
+      .replace(/(?:\u200c?(?:ದಲ್ಲಿ|ಯಲ್ಲಿ|ಇನಲ್ಲಿ|ನಲ್ಲಿ|ಲ್ಲಿ|ಗೆ|ಕ್ಕೆ))$/u, '')
+      .replace(/\s+(?:for|at|in)$/i, ''),
+  );
+
+  return {
+    cleanedStop,
+    stayMinutes: Math.max(5, Math.min(720, stayMinutes)),
+  };
+}
+
+const EN_VIA_SEP_PATTERN =
+  '(?:via|vihar|viya|vaia|vyah|vaya|halt(?:\\s+at)?|halting\\s+at|stop(?:\\s+at)?|stopping\\s+at|with\\s+(?:a\\s+)?(?:stop|halt)\\s+at|break\\s+at)';
+
+function splitViaChunks(rawVia: string): ParsedTranscriptViaStop[] {
+  const parts = rawVia
+    .split(/\s*(?:,|;|\bthen\b|\band\b|\bvia\b|\bvihar\b|\bviya\b|\bvaia\b|\bvyah\b|\bvaya\b|\bhalt(?:\s+at)?\b|\bstop(?:\s+at)?\b|और|फिर|वाया|होकर|ಮತ್ತು|ನಂತರ|ಮೂಲಕ)\s*/iu)
+    .map((p) => cleanSpokenSegment(p))
+    .filter(Boolean)
+    .slice(0, 3);
+  const out: ParsedTranscriptViaStop[] = [];
+  for (const part of parts) {
+    const parsed = parseStayDurationMinutes(part);
+    if (parsed.cleanedStop) {
+      out.push({ stop: parsed.cleanedStop, stayMinutes: parsed.stayMinutes });
+    }
+  }
+  return out;
+}
+
+function stripKannadaDative(raw: string): string {
+  return cleanSpokenSegment(
+    cleanSpokenSegment(raw)
+      .replace(/\s+(?:ಗೆ|ಕ್ಕೆ|ಇಗೆ|ವರೆಗೆ|ತನಕ)$/u, '')
+      .replace(/(?:\u200c?(?:ಗೆ|ಕ್ಕೆ|ವರೆಗೆ|ತನಕ))$/u, ''),
+  );
+}
+
+export function extractViaStopPhrase(transcript: string): ParsedTranscriptViaStop[] {
+  const cleaned = cleanSpokenSegment(transcript)
+    .replace(/^(?:(?:add|insert|include|set)\s+(?:a\s+)?(?:via\s+stop|stopover|halt|stop)(?:\s+(?:at|in|to))?\s*)/i, '')
+    .replace(new RegExp(`^(?:${EN_VIA_SEP_PATTERN})\\s+`, 'i'), '')
+    .replace(/^(?:(?:वाया|रुककर|होकर)\s+)/u, '')
+    .replace(/^(?:(?:ಮೂಲಕ|ನಿಂತು)\s+)/u, '')
+    .replace(/\s+(?:होकर|रुककर|रुक\s*कर|ठहरकर|ಮೂಲಕ|ನಿಂತು|please)$/iu, '')
+    .trim();
+  if (!cleaned) return [];
+  return splitViaChunks(cleaned);
+}
+
+export function isStandaloneViaCommand(transcript: string): boolean {
+  const cleaned = cleanSpokenSegment(transcript);
+  if (!cleaned) return false;
+  return (
+    /^(?:add\s+(?:a\s+)?(?:via\s+stop|stopover|halt)|via\b|vihar\b|halt\s+at\b|stop\s+at\b|वाया\b)/iu.test(cleaned) ||
+    /(?:होकर|रुककर|ಮೂಲಕ|ನಿಂತು)$/u.test(cleaned)
+  );
+}
+
+export function extractPlacesFromTranscript(transcript: string): ParsedTranscriptPlaces | null {
   const cleaned = cleanSpokenSegment(transcript);
   if (!cleaned) return null;
 
-  // Hindi / Hinglish in spoken order: "(मुझे/मैं/mujhe) X से|se Y (तक/जाना है/...)"
+  // Hindi / Hinglish in spoken order, supporting optional via/dwell:
+  // e.g. "केन्गेरी से जयनगर में 1 घंटा रुककर बनशंकरी जाना है" or "केन्गेरी से बनशंकरी, जयनगर होकर"
   const hiCleaned = cleaned
     .replace(/^(?:(?:मुझे|मैं|हमें|हमको|कृपया|प्लीज़|mujhe|main|mein|humein|please)\s+)+/iu, '')
     .trim();
   const hiMatch = hiCleaned.match(/^(.+?)\s+(?:से|se)\s+(.+)$/iu);
   if (hiMatch) {
     const origin = cleanSpokenSegment(hiMatch[1]);
-    const destination = stripTrailingHindiIntent(hiMatch[2]);
-    if (origin && destination) return { origin, destination };
+    const rest = stripTrailingHindiIntent(hiMatch[2]);
+    // Pattern 1: "<via + optional stay> होकर/रुककर <dest>" (supports multiple chained होकर hops)
+    const hiInlineVia = rest.match(/^(.+?)\s+(?:होकर|रुककर|रुक\s*कर|ठहरकर)\s+(.+)$/iu);
+    if (origin && hiInlineVia) {
+      const viaStops = splitViaChunks(hiInlineVia[1]);
+      const destination = stripTrailingHindiIntent(hiInlineVia[2]);
+      if (destination && viaStops.length > 0) {
+        return { origin, destination, viaStops };
+      }
+    }
+    // Pattern 2: "<dest>, <via + optional stay> होकर/रुककर" or comma-separated 3rd-5th stops at end
+    const hiTrailingVia = rest.match(/^(.+?)(?:,|\s+via|\s+vihar|\s+वाया)\s*(.+?)\s*(?:होकर|रुककर|रुक\s*कर)?$/iu);
+    if (origin && hiTrailingVia && /(?:,|होकर|रुककर|रुक\s*कर|via|vihar|वाया)/iu.test(rest)) {
+      const destination = stripTrailingHindiIntent(hiTrailingVia[1]);
+      const viaStops = splitViaChunks(hiTrailingVia[2]);
+      if (destination && viaStops.length > 0) {
+        return { origin, destination, viaStops };
+      }
+    }
+    if (origin && rest) return { origin, destination: rest };
   }
 
-  // English / mixed script in spoken order: "(from) X to|towards|till|tak Y"
-  const preparedEn = stripLeadingOriginIntent(cleaned);
+  // English / mixed script in spoken order: "(from) X to|towards|till Y (via|vihar|halt|stop at Z [for ...])"
+  const preparedEn = stripLeadingOriginIntent(cleaned)
+    .replace(/\s+(?:please|bus route|bus|route|jaana hai|jana hai|जाना है|जाना चाहता हूँ|जाना चाहता हूं|जाना चाहती हूँ|जाना चाहती हूं)$/iu, '')
+    .trim();
+
+  // Pattern A: "X via|vihar|halt|stop at Z [for 1 hour] to Y"
+  const enViaBeforeTo = preparedEn.match(
+    new RegExp(`^(.+?)\\s+${EN_VIA_SEP_PATTERN}\\s+(.+?)\\s+(?:to|towards|till|until)\\s+(.+)$`, 'iu'),
+  );
+  if (enViaBeforeTo) {
+    const origin = cleanSpokenSegment(stripLeadingOriginIntent(enViaBeforeTo[1]));
+    const viaStops = splitViaChunks(enViaBeforeTo[2]);
+    const destination = stripTrailingHindiIntent(cleanSpokenSegment(enViaBeforeTo[3]));
+    if (origin && destination && viaStops.length > 0) {
+      return { origin, destination, viaStops };
+    }
+  }
+
+  // Pattern B: "X to Y via|vihar|halt|stop at Z [for 1 hour]" (or comma/then 3rd-5th location at end)
   const enMatch = preparedEn.match(
-    /^(.+?)\s+(?:to|towards|till|until|tak|तक)\s+(.+?)(?:\s+(?:please|bus route|bus|route|jaana hai|jana hai|जाना है|जाना चाहता हूँ|जाना चाहता हूं|जाना चाहती हूँ|जाना चाहती हूं))?$/iu,
+    /^(.+?)\s+(?:to|towards|till|until|tak|तक)\s+(.+?)$/iu,
   );
   if (enMatch) {
     const origin = cleanSpokenSegment(stripLeadingOriginIntent(enMatch[1]));
-    const destination = stripTrailingHindiIntent(cleanSpokenSegment(enMatch[2]));
-    if (origin && destination) return { origin, destination };
+    const rhs = stripTrailingHindiIntent(cleanSpokenSegment(enMatch[2]));
+    const rhsVia = rhs.match(new RegExp(`^(.+?)\\s+${EN_VIA_SEP_PATTERN}\\s+(.+)$`, 'iu'));
+    if (origin && rhsVia) {
+      const destination = cleanSpokenSegment(rhsVia[1]);
+      const viaStops = splitViaChunks(rhsVia[2]);
+      if (destination && viaStops.length > 0) {
+        return { origin, destination, viaStops };
+      }
+    }
+
+    // Pattern B2: Chained 3-5 locations with "to": "A to V1 to D" or "A to V1 to V2 to V3 to D"
+    const chainedToParts = rhs.split(/\s+(?:to|towards|till|until)\s+/iu).map((p) => cleanSpokenSegment(p)).filter(Boolean);
+    if (origin && chainedToParts.length >= 2) {
+      const destination = chainedToParts[chainedToParts.length - 1];
+      const viaStops = chainedToParts.slice(0, -1).slice(0, 3).map((part) => {
+        const parsed = parseStayDurationMinutes(part);
+        return { stop: parsed.cleanedStop || part, stayMinutes: parsed.stayMinutes };
+      }).filter((v) => Boolean(v.stop));
+      if (destination && viaStops.length > 0) {
+        return { origin, destination, viaStops };
+      }
+    }
+
+    // Pattern B3: 3rd to 5th location appended at the end with comma / "then" (e.g. "A to D, V1, V2")
+    const trailingParts = rhs.split(/\s*(?:,|;|\bthen\b)\s*/iu).map((p) => cleanSpokenSegment(p)).filter(Boolean);
+    if (origin && trailingParts.length >= 2) {
+      const destination = trailingParts[0];
+      const viaStops = trailingParts.slice(1, 4).map((part) => {
+        const parsed = parseStayDurationMinutes(part);
+        return { stop: parsed.cleanedStop || part, stayMinutes: parsed.stayMinutes };
+      }).filter((v) => Boolean(v.stop));
+      if (destination && viaStops.length > 0) {
+        return { origin, destination, viaStops };
+      }
+    }
+
+    if (origin && rhs) return { origin, destination: rhs };
   }
 
-  // Kannada in spoken order: supports attached suffixes ("ಮೆಜೆಸ್ಟಿಕ್ನಿಂದ", "ಸಿಟಿಯಿಂದ", "ಸಿಟಿಗೆ") and spaced forms.
+  // Kannada in spoken order: supports attached suffixes ("ಮೆಜೆಸ್ಟಿಕ್ನಿಂದ") and optional via ("ಮೂಲಕ", "ನಿಂತು").
   const knCleaned = cleaned.replace(/^(?:(?:ನಾನು|ನನಗೆ|ನಾವು|ದಯವಿಟ್ಟು)\s+)+/u, '').trim();
   const knNoVerb = knCleaned
     .replace(/(?:\s+(?:ಹೋಗಬೇಕು|ಹೋಗ್ಬೇಕು|ಹೋಗ್ತೀನಿ|ಹೋಗುತ್ತೇನೆ|ಹೋಗೋಣ|ಬಸ್ ಬೇಕು|ಬಸ್ ಯಾವುದು|ಬಸ್|ಕಡೆಗೆ))+$/u, '')
@@ -181,10 +377,24 @@ export function extractPlacesFromTranscript(transcript: string): { origin: strin
   const knMatch = knNoVerb.match(/^(.+?)(?:\u200c?(?:ಯಿಂದ|ನಿಂದ|ದಿಂದ)|\s+(?:ಇಂದ|ನಿಂದ))\s+(.+?)$/u);
   if (knMatch) {
     const origin = cleanSpokenSegment(knMatch[1]);
-    const rawDest = cleanSpokenSegment(knMatch[2])
-      .replace(/\s+(?:ಗೆ|ಕ್ಕೆ|ಇಗೆ|ವರೆಗೆ|ತನಕ)$/u, '')
-      .replace(/(?:\u200c?(?:ಗೆ|ಕ್ಕೆ|ವರೆಗೆ|ತನಕ))$/u, '');
-    const destination = cleanSpokenSegment(rawDest);
+    const restKn = cleanSpokenSegment(knMatch[2]);
+    const knInlineVia = restKn.match(/^(.+?)\s+(?:ಮೂಲಕ|ನಿಂತು)\s+(.+)$/u);
+    if (origin && knInlineVia) {
+      const viaStops = splitViaChunks(knInlineVia[1]);
+      const destination = stripKannadaDative(knInlineVia[2]);
+      if (destination && viaStops.length > 0) {
+        return { origin, destination, viaStops };
+      }
+    }
+    const knTrailingParts = restKn.split(/\s*(?:,|;|\bನಂತರ\b)\s*/u).map((p) => cleanSpokenSegment(p)).filter(Boolean);
+    if (origin && knTrailingParts.length >= 2) {
+      const destination = stripKannadaDative(knTrailingParts[0]);
+      const viaStops = splitViaChunks(knTrailingParts.slice(1).join(', '));
+      if (destination && viaStops.length > 0) {
+        return { origin, destination, viaStops };
+      }
+    }
+    const destination = stripKannadaDative(restKn);
     if (origin && destination) return { origin, destination };
   }
 
@@ -465,6 +675,22 @@ export function buildRouteSummarySpeech(
   const datePart = result.service_date ? ` for ${result.service_date}` : '';
   const fareSentence = formatSpokenFare(route.fare, language, isRecovery);
 
+  if (route.is_multi_stop && route.via_stopovers && route.via_stopovers.length > 0) {
+    const viaNames = route.via_stopovers.map((v) => `${v.stop_name} (${v.stay_minutes}m)`).join(', ');
+    if (language === 'kn-IN') {
+      const originKn = cleanKannadaStopForSpeech(result.origin_stop?.kannada_name, result.origin);
+      const destKn = cleanKannadaStopForSpeech(result.destination_stop?.kannada_name, result.destination);
+      const viaKn = route.via_stopovers
+        .map((v) => `${cleanKannadaStopForSpeech(v.stop_name_kn, v.stop_name)} (${v.stay_minutes} ನಿಮಿಷ)`)
+        .join(', ');
+      return `${originKn} ನಿಂದ ${viaKn} ಮೂಲಕ ${destKn} ಗೆ ಬಹು-ನಿಲ್ದಾಣದ ಮಾರ್ಗ. ಒಟ್ಟು ${route.stop_count} ನಿಲ್ದಾಣಗಳು. ${fareSentence}`;
+    }
+    if (language === 'hi-IN') {
+      return `${result.origin} से ${viaNames} होकर ${result.destination} तक मल्टी-स्टॉप मार्ग तैयार है। कुल ${route.stop_count} स्टॉप हैं। ${fareSentence}`;
+    }
+    return `Multi-stop BMTC journey${datePart}: ${result.origin} to ${result.destination} via ${viaNames}. Total ${route.stop_count} stops. ${fareSentence}`;
+  }
+
   if (language === 'kn-IN') {
     const originKn = cleanKannadaStopForSpeech(result.origin_stop?.kannada_name, result.origin);
     const destKn = cleanKannadaStopForSpeech(result.destination_stop?.kannada_name, result.destination);
@@ -549,4 +775,84 @@ export function buildRouteChoiceSpeech(route: RouteOption, language: Language, i
     return `${route.label}। ${route.stop_count} स्टॉप और ${route.transfer_count} बदलाव। ${fareSentence}`;
   }
   return `${route.label}. ${route.stop_count} stops and ${route.transfer_count} ${route.transfer_count === 1 ? 'change' : 'changes'}. ${fareSentence}`;
+}
+
+export function buildGpsStopAlertSpeech(
+  eventType: 'stage1' | 'stage2' | 'arrived' | 'overshoot' | 'off_route',
+  stopName: string,
+  stopNameKn: string | null | undefined,
+  language: Language,
+  stopsRemaining?: number,
+  isTransferOrStopover = false,
+): string {
+  const stopKn = cleanKannadaStopForSpeech(stopNameKn, stopName);
+  if (eventType === 'stage1') {
+    const rem = stopsRemaining ?? 2;
+    if (language === 'hi-IN') {
+      return isTransferOrStopover
+        ? `ध्यान दें: आपका बदलाव स्टॉप ${stopName} लगभग ${rem} स्टॉप दूर है। उतरने की तैयारी करें।`
+        : `ध्यान दें: आपकी मंज़िल ${stopName} लगभग ${rem} स्टॉप दूर है। उतरने की तैयारी करें।`;
+    }
+    if (language === 'kn-IN') {
+      return isTransferOrStopover
+        ? `ಗಮನಿಸಿ: ನಿಮ್ಮ ಬದಲಾವಣೆ ನಿಲ್ದಾಣ ${stopKn} ಇನ್ನು ${rem} ನಿಲ್ದಾಣಗಳ ದೂರದಲ್ಲಿದೆ. ಇಳಿಯಲು ಸಿದ್ಧರಾಗಿ.`
+        : `ಗಮನಿಸಿ: ನಿಮ್ಮ ಗಮ್ಯಸ್ಥಾನ ${stopKn} ಇನ್ನು ${rem} ನಿಲ್ದಾಣಗಳ ದೂರದಲ್ಲಿದೆ. ಇಳಿಯಲು ಸಿದ್ಧರಾಗಿ.`;
+    }
+    return isTransferOrStopover
+      ? `Heads up: your transfer stop ${stopName} is about ${rem} stops away. Get ready to alight.`
+      : `Heads up: your destination ${stopName} is about ${rem} stops away. Get ready to alight.`;
+  }
+
+  if (eventType === 'stage2') {
+    if (language === 'hi-IN') {
+      return `अगला स्टॉप आपका है: ${stopName}। कृपया उतरने के लिए दरवाज़े के पास जाएँ।`;
+    }
+    if (language === 'kn-IN') {
+      return `ಮುಂದಿನ ನಿಲ್ದಾಣ ನಿಮ್ಮದು: ${stopKn}. ದಯವಿಟ್ಟು ಇಳಿಯಲು ಬಾಗಿಲಿನ ಹತ್ತಿರ ಬನ್ನಿ.`;
+    }
+    return `Next stop is yours: ${stopName}. Please move towards the exit to alight.`;
+  }
+
+  if (eventType === 'arrived') {
+    if (language === 'hi-IN') {
+      return `आप ${stopName} पहुँच गए हैं। आपकी यात्रा शुभ हो।`;
+    }
+    if (language === 'kn-IN') {
+      return `ನೀವು ${stopKn} ತಲುಪಿದ್ದೀರಿ. ನಿಮ್ಮ ಪ್ರಯಾಣ ಸುಖಕರವಾಗಿರಲಿ.`;
+    }
+    return `You have arrived at ${stopName}. Have a safe journey.`;
+  }
+
+  if (eventType === 'off_route') {
+    if (language === 'hi-IN') {
+      return `लगता है आप तय बस मार्ग से दूर हैं। नया मार्ग देखने के लिए 'Recover' कहें या टैप करें।`;
+    }
+    if (language === 'kn-IN') {
+      return `ನೀವು ಬಸ್ ಮಾರ್ಗದಿಂದ ದೂರ ಹೋಗಿರುವಂತೆ ಕಾಣುತ್ತಿದೆ. ಹೊಸ ಮಾರ್ಗಕ್ಕೆ 'Recover' ಹೇಳಿ ಅಥವಾ ಟ್ಯಾಪ್ ಮಾಡಿ.`;
+    }
+    return `It looks like you are off the bus route near ${stopName}. Say 'Recover' or tap to reroute.`;
+  }
+
+  // overshoot
+  if (language === 'hi-IN') {
+    return `लगता है आप ${stopName} से आगे निकल गए हैं। नया मार्ग पाने के लिए 'Recover' कहें या टैप करें।`;
+  }
+  if (language === 'kn-IN') {
+    return `ನೀವು ${stopKn} ನಿಲ್ದಾಣವನ್ನು ದಾಟಿರುವಂತೆ ಕಾಣುತ್ತಿದೆ. ಹೊಸ ಮಾರ್ಗಕ್ಕಾಗಿ 'Recover' ಹೇಳಿ ಅಥವಾ ಟ್ಯಾಪ್ ಮಾಡಿ.`;
+  }
+  return `It looks like you passed ${stopName}. Say 'Recover' or tap to reroute.`;
+}
+
+export function buildConductorKannadaSpeech(
+  alightStopKn?: string | null,
+  alightStopEn?: string | null,
+  ticketCount = 1,
+  isShaktiOrPass = false,
+): string {
+  const stopSpoken = cleanKannadaStopForSpeech(alightStopKn, alightStopEn) || alightStopEn || 'ಮುಂದಿನ ನಿಲ್ದಾಣ';
+  const count = Math.max(1, Math.min(6, Math.round(ticketCount || 1)));
+  if (isShaktiOrPass) {
+    return `ಶಕ್ತಿ ಪಾಸ್. ${stopSpoken} ಬಂದಾಗ ದಯವಿಟ್ಟು ತಿಳಿಸಿ.`;
+  }
+  return `${count} ${stopSpoken} ಟಿಕೆಟ್ ಕೊಡಿ. ${stopSpoken} ಬಂದಾಗ ದಯವಿಟ್ಟು ತಿಳಿಸಿ.`;
 }

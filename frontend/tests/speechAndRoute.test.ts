@@ -2,9 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   analyzeHindiConfusableSpeech,
+  buildConductorKannadaSpeech,
+  buildGpsStopAlertSpeech,
   buildRouteSummarySpeech,
   extractPlacesFromTranscript,
+  extractViaStopPhrase,
   formatSpokenFare,
+  isStandaloneViaCommand,
 } from '../src/services/speechEngine';
 import {
   formatDisplayTime,
@@ -15,8 +19,11 @@ import {
 import {
   buildFallbackGeometry,
   buildRouteTimeline,
+  createInitialGpsTrackerState,
+  evaluateGpsProgress,
   getMarkerStateAtSnapshot,
   isStepWalkingTransition,
+  snapGpsToTimeline,
 } from '../src/utils/journeySimulation';
 import type { PlanResponse, RouteFare, RouteGeometryResponse, RouteOption } from '../src/types/transit';
 
@@ -358,4 +365,262 @@ test('route timeline distinguishes walking transfers, animates bus along shape d
     isWalking: true,
   });
   assert.equal(midWalk.mode, 'walk');
+});
+
+test('snapGpsToTimeline, 2-fix geofence, 2-stage pre-arrival, and overshoot/off-route recovery', () => {
+  const gpsRoute: RouteOption = {
+    id: 'gps-direct',
+    label: 'Bus 500D',
+    transfer_count: 0,
+    stop_count: 4,
+    stops: ['Stop 0', 'Stop 1', 'Stop 2', 'Stop 3', 'Stop 4'],
+    segments: [
+      {
+        line_id: 'R500',
+        line_name: '500D',
+        route_short_name: '500D',
+        stops: ['Stop 0', 'Stop 1', 'Stop 2', 'Stop 3', 'Stop 4'],
+        stop_ids: ['S0', 'S1', 'S2', 'S3', 'S4'],
+        stop_coordinates: [
+          [12.9000, 77.5000],
+          [12.9045, 77.5000],
+          [12.9090, 77.5000],
+          [12.9125, 77.5000],
+          [12.9150, 77.5000],
+        ],
+      },
+    ],
+  };
+
+  const geo: RouteGeometryResponse = {
+    route_id: gpsRoute.id,
+    shape_available: true,
+    has_approximate_leg: false,
+    bounds: [
+      [12.9000, 77.5000],
+      [12.9150, 77.5000],
+    ],
+    legs: [
+      {
+        leg_index: 0,
+        geometry_source: 'shape_dist_traveled',
+        is_approximate: false,
+        total_distance_m: 1668,
+        coordinates: [
+          [12.9000, 77.5000],
+          [12.9045, 77.5000],
+          [12.9090, 77.5000],
+          [12.9125, 77.5000],
+          [12.9150, 77.5000],
+        ],
+        cum_distances_m: [0, 500, 1000, 1390, 1668],
+        stops: [
+          { stop_index: 0, stop_id: 'S0', stop_sequence: 1, stop_name: 'Stop 0', lat: 12.9000, lon: 77.5000, distance_along_leg_m: 0 },
+          { stop_index: 1, stop_id: 'S1', stop_sequence: 2, stop_name: 'Stop 1', lat: 12.9045, lon: 77.5000, distance_along_leg_m: 500 },
+          { stop_index: 2, stop_id: 'S2', stop_sequence: 3, stop_name: 'Stop 2', lat: 12.9090, lon: 77.5000, distance_along_leg_m: 1000 },
+          { stop_index: 3, stop_id: 'S3', stop_sequence: 4, stop_name: 'Stop 3', lat: 12.9125, lon: 77.5000, distance_along_leg_m: 1390 },
+          { stop_index: 4, stop_id: 'S4', stop_sequence: 5, stop_name: 'Stop 4', lat: 12.9150, lon: 77.5000, distance_along_leg_m: 1668 },
+        ],
+      },
+    ],
+  };
+
+  const tl = buildRouteTimeline(gpsRoute, geo);
+
+  // 1. Snapping projects onto road and clamps backward jitter monotonically forward.
+  const snapForward = snapGpsToTimeline(tl, 12.9090, 77.5000, 0);
+  assert.ok(Math.abs(snapForward.snappedArcDistanceM - 1000) < 5);
+  assert.equal(snapForward.currentStopIndex, 2);
+  assert.equal(snapForward.stopsRemainingToTarget, 2);
+  assert.ok(Math.abs(snapForward.distanceToTargetStopM - 668) < 10);
+
+  const snapBackwardNoise = snapGpsToTimeline(tl, 12.9070, 77.5000, snapForward.snappedArcDistanceM);
+  assert.equal(snapBackwardNoise.snappedArcDistanceM, snapForward.snappedArcDistanceM);
+
+  // 2. Discard inaccurate fixes (> 80m).
+  let state = createInitialGpsTrackerState();
+  const poorFix = evaluateGpsProgress(tl, state, { lat: 12.9090, lng: 77.5000, accuracy: 120 });
+  assert.equal(poorFix.accepted, false);
+  assert.equal(poorFix.state.confirmedStopIndex, 0);
+
+  // 3. Single fix inside 75m of Stop 2 does NOT advance confirmedStopIndex until 2nd consecutive fix.
+  const fix2a = evaluateGpsProgress(tl, state, { lat: 12.9091, lng: 77.5000, accuracy: 15 });
+  assert.equal(fix2a.accepted, true);
+  assert.equal(fix2a.state.confirmedStopIndex, 0);
+  state = fix2a.state;
+
+  const fix2b = evaluateGpsProgress(tl, state, { lat: 12.9090, lng: 77.5000, accuracy: 12 });
+  assert.equal(fix2b.state.confirmedStopIndex, 2);
+  // Now 2 stops away (~668m -> Wait: let's check Stage 1 at <=2 stops!)
+  assert.ok(fix2b.events.some((e) => e.type === 'stage1'));
+  state = fix2b.state;
+
+  // 4. Advance to Stop 3 (within 1 stop / ~250m of Stop 4) -> fires Stage 2!
+  const fix3a = evaluateGpsProgress(tl, state, { lat: 12.9126, lng: 77.5000, accuracy: 12 });
+  state = fix3a.state;
+  const fix3b = evaluateGpsProgress(tl, state, { lat: 12.9125, lng: 77.5000, accuracy: 10 });
+  assert.equal(fix3b.state.confirmedStopIndex, 3);
+  assert.ok(fix3b.events.some((e) => e.type === 'stage2'));
+  state = fix3b.state;
+
+  // 5. Two consecutive fixes inside 75m of Stop 4 -> marks arrived!
+  const fix4a = evaluateGpsProgress(tl, state, { lat: 12.9149, lng: 77.5000, accuracy: 10 });
+  const fix4b = evaluateGpsProgress(tl, fix4a.state, { lat: 12.9150, lng: 77.5000, accuracy: 10 });
+  assert.equal(fix4b.state.arrived, true);
+  assert.ok(fix4b.events.some((e) => e.type === 'arrived'));
+
+  // 6. Off-route (>350m perpendicular) and Overshoot (>200m past transfer target) triggers recovery events.
+  const offRouteRes = evaluateGpsProgress(tl, createInitialGpsTrackerState(), {
+    lat: 12.9050,
+    lng: 77.5050, // ~540m east of polyline!
+    accuracy: 15,
+  });
+  assert.ok(offRouteRes.events.some((e) => e.type === 'off_route'));
+
+  // Transfer overshoot test: 1-transfer route where Leg 1 goes S0 -> XFER (1000m) and Leg 2 extends further.
+  const xferRoute: RouteOption = {
+    id: 'xfer-overshoot',
+    label: 'Bus A + Bus B',
+    transfer_count: 1,
+    stop_count: 2,
+    stops: ['Start', 'Transfer Hub', 'End'],
+    transfers: [
+      {
+        from_stop_id: 'X',
+        from_stop_name: 'Transfer Hub',
+        to_stop_id: 'X',
+        to_stop_name: 'Transfer Hub',
+        min_transfer_time: 120,
+        same_stop: true,
+      },
+    ],
+    segments: [
+      { line_id: 'RA', line_name: 'A', route_short_name: 'A', stops: ['Start', 'Transfer Hub'] },
+      { line_id: 'RB', line_name: 'B', route_short_name: 'B', stops: ['Transfer Hub', 'End'] },
+    ],
+  };
+  const xferGeo: RouteGeometryResponse = {
+    route_id: 'xfer-overshoot',
+    shape_available: true,
+    has_approximate_leg: false,
+    bounds: [[12.9000, 77.5000], [12.9200, 77.5000]],
+    legs: [
+      {
+        leg_index: 0,
+        geometry_source: 'shape_dist_traveled',
+        is_approximate: false,
+        total_distance_m: 1000,
+        coordinates: [[12.9000, 77.5000], [12.9090, 77.5000]],
+        cum_distances_m: [0, 1000],
+        stops: [
+          { stop_index: 0, stop_id: 'S0', stop_sequence: 1, stop_name: 'Start', lat: 12.9000, lon: 77.5000, distance_along_leg_m: 0 },
+          { stop_index: 1, stop_id: 'X', stop_sequence: 2, stop_name: 'Transfer Hub', lat: 12.9090, lon: 77.5000, distance_along_leg_m: 1000 },
+        ],
+      },
+      {
+        leg_index: 1,
+        geometry_source: 'shape_dist_traveled',
+        is_approximate: false,
+        total_distance_m: 1200,
+        coordinates: [[12.9090, 77.5000], [12.9200, 77.5000]],
+        cum_distances_m: [0, 1200],
+        stops: [
+          { stop_index: 0, stop_id: 'X', stop_sequence: 1, stop_name: 'Transfer Hub', lat: 12.9090, lon: 77.5000, distance_along_leg_m: 0 },
+          { stop_index: 1, stop_id: 'E', stop_sequence: 2, stop_name: 'End', lat: 12.9200, lon: 77.5000, distance_along_leg_m: 1200 },
+        ],
+      },
+    ],
+  };
+  const xferTl = buildRouteTimeline(xferRoute, xferGeo);
+  const overshootRes = evaluateGpsProgress(xferTl, createInitialGpsTrackerState(), {
+    lat: 12.9125, // ~388m past Transfer Hub while confirmedStopIndex is still 0!
+    lng: 77.5000,
+    accuracy: 15,
+  });
+  assert.ok(overshootRes.events.some((e) => e.type === 'overshoot' && e.stop.stopName === 'Transfer Hub'));
+});
+
+test('multi-stop EN/HI/KN voice parsing, GPS alert copy, and conductor Kannada TTS script', () => {
+  assert.deepEqual(
+    extractPlacesFromTranscript('Kengeri to Banashankari via Jayanagar for 1 hour'),
+    {
+      origin: 'Kengeri',
+      destination: 'Banashankari',
+      viaStops: [{ stop: 'Jayanagar', stayMinutes: 60 }],
+    },
+  );
+  assert.deepEqual(
+    extractPlacesFromTranscript('केन्गेरी से जयनगर में 45 मिनट रुककर बनशंकरी जाना है'),
+    {
+      origin: 'केन्गेरी',
+      destination: 'बनशंकरी',
+      viaStops: [{ stop: 'जयनगर', stayMinutes: 45 }],
+    },
+  );
+  assert.deepEqual(
+    extractPlacesFromTranscript('ಕೆಂಗೇರಿಯಿಂದ ಜಯನಗರದಲ್ಲಿ 1 ಗಂಟೆ ನಿಂತು ಬನಶಂಕರಿಗೆ ಹೋಗಬೇಕು'),
+    {
+      origin: 'ಕೆಂಗೇರಿ',
+      destination: 'ಬನಶಂಕರಿ',
+      viaStops: [{ stop: 'ಜಯನಗರ', stayMinutes: 60 }],
+    },
+  );
+
+  const stage2Kn = buildGpsStopAlertSpeech('stage2', 'Central Silk Board', 'ಸಿಲ್ಕ್ ಬೋರ್ಡ್', 'kn-IN', 1, false);
+  assert.match(stage2Kn, /ಮುಂದಿನ ನಿಲ್ದಾಣ ನಿಮ್ಮದು.*ಸಿಲ್ಕ್ ಬೋರ್ಡ್/);
+
+  const overshootEn = buildGpsStopAlertSpeech('overshoot', 'Jayanagar', null, 'en-IN');
+  assert.match(overshootEn, /passed Jayanagar.*Recover/i);
+
+  const conductorScript = buildConductorKannadaSpeech('ಜಯನಗರ (Jayanagar)', 'Jayanagar', 2, false);
+  assert.equal(conductorScript, '2 ಜಯನಗರ, Jayanagar ಟಿಕೆಟ್ ಕೊಡಿ. ಜಯನಗರ, Jayanagar ಬಂದಾಗ ದಯವಿಟ್ಟು ತಿಳಿಸಿ.');
+
+  const shaktiScript = buildConductorKannadaSpeech('ಸಿಲ್ಕ್ ಬೋರ್ಡ್', 'Silk Board', 1, true);
+  assert.equal(shaktiScript, 'ಶಕ್ತಿ ಪಾಸ್. ಸಿಲ್ಕ್ ಬೋರ್ಡ್ ಬಂದಾಗ ದಯವಿಟ್ಟು ತಿಳಿಸಿ.');
+
+  // ASR homophones for "via" ("Vihar"), halt phrasing, 3rd-to-5th location chains, and standalone via voice input.
+  assert.deepEqual(
+    extractPlacesFromTranscript('Bellandur to Basavanagudi Vihar Jayanagar.'),
+    {
+      origin: 'Bellandur',
+      destination: 'Basavanagudi',
+      viaStops: [{ stop: 'Jayanagar', stayMinutes: 30 }],
+    },
+  );
+  assert.deepEqual(
+    extractPlacesFromTranscript('Bellandur to Basavanagudi halt at Jayanagar for 45 mins'),
+    {
+      origin: 'Bellandur',
+      destination: 'Basavanagudi',
+      viaStops: [{ stop: 'Jayanagar', stayMinutes: 45 }],
+    },
+  );
+  assert.deepEqual(
+    extractPlacesFromTranscript('Bellandur to Koramangala to Silk Board to Jayanagar to Basavanagudi'),
+    {
+      origin: 'Bellandur',
+      destination: 'Basavanagudi',
+      viaStops: [
+        { stop: 'Koramangala', stayMinutes: 30 },
+        { stop: 'Silk Board', stayMinutes: 30 },
+        { stop: 'Jayanagar', stayMinutes: 30 },
+      ],
+    },
+  );
+  assert.deepEqual(
+    extractPlacesFromTranscript('Bellandur to Basavanagudi, Jayanagar, Silk Board'),
+    {
+      origin: 'Bellandur',
+      destination: 'Basavanagudi',
+      viaStops: [
+        { stop: 'Jayanagar', stayMinutes: 30 },
+        { stop: 'Silk Board', stayMinutes: 30 },
+      ],
+    },
+  );
+  assert.deepEqual(extractViaStopPhrase('add via stop Jayanagar for 1 hour'), [
+    { stop: 'Jayanagar', stayMinutes: 60 },
+  ]);
+  assert.equal(isStandaloneViaCommand('via Jayanagar for 1 hour'), true);
+  assert.equal(isStandaloneViaCommand('Bellandur to Basavanagudi'), false);
 });

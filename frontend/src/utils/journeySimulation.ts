@@ -18,10 +18,13 @@ export type TimelineStop = {
   lon: number | null;
   busNumber: string;
   distanceAlongLegM: number;
+  globalArcDistanceM?: number;
   isOrigin: boolean;
   isDestination: boolean;
   isTransferAlight: boolean;
   isTransferBoard: boolean;
+  isStopover?: boolean;
+  stayMinutes?: number;
   transferNote?: string;
 };
 
@@ -50,6 +53,8 @@ export type TimelineLeg = {
   coordinates: Array<[number, number]>;
   cumDistancesM: number[];
   totalDistanceM: number;
+  globalStartDistM?: number;
+  globalEndDistM?: number;
   startGlobalIndex: number;
   endGlobalIndex: number;
 };
@@ -63,6 +68,8 @@ export type WalkingConnector = {
   walkMeters: number;
   scheduledWaitMinutes?: number | null;
   coordinates: Array<[number, number]>;
+  globalStartDistM?: number;
+  globalEndDistM?: number;
 };
 
 export type RouteTimeline = {
@@ -72,6 +79,7 @@ export type RouteTimeline = {
   legs: TimelineLeg[];
   walkingConnectors: WalkingConnector[];
   hasApproximateLeg: boolean;
+  totalArcDistanceM?: number;
   bounds: [[number, number], [number, number]] | null;
 };
 
@@ -251,6 +259,14 @@ export function buildRouteTimeline(
 
   const allLats: number[] = [];
   const allLons: number[] = [];
+  let arcCursor = 0;
+
+  const stopoverByAfterSeg = new Map<number, NonNullable<RouteOption['via_stopovers']>[number]>();
+  const stopoverByBeforeSeg = new Map<number, NonNullable<RouteOption['via_stopovers']>[number]>();
+  for (const sv of route.via_stopovers || []) {
+    stopoverByAfterSeg.set(sv.segment_index_after, sv);
+    stopoverByBeforeSeg.set(sv.segment_index_before, sv);
+  }
 
   route.segments.forEach((seg, legIdx) => {
     const legGeo = effectiveGeo.legs[legIdx];
@@ -268,6 +284,51 @@ export function buildRouteTimeline(
       allLons.push(lon);
     }
 
+    const xferPrev = getTransferForGap(route, legIdx);
+    const xferNext = getTransferForGap(route, legIdx + 1);
+    const prevOverlap = legIdx > 0 && xferPrev?.same_stop ? 1 : 0;
+
+    if (legIdx > 0 && xferPrev && !xferPrev.same_stop) {
+      const prevLegGeo = effectiveGeo.legs[legIdx - 1];
+      const fromGeoStop = prevLegGeo.stops[prevLegGeo.stops.length - 1];
+      const toGeoStop = legGeo.stops[0];
+      const fromLat = fromGeoStop?.lat ?? route.segments[legIdx - 1].alighting_stop?.stop_lat ?? null;
+      const fromLon = fromGeoStop?.lon ?? route.segments[legIdx - 1].alighting_stop?.stop_lon ?? null;
+      const toLat = toGeoStop?.lat ?? seg.boarding_stop?.stop_lat ?? null;
+      const toLon = toGeoStop?.lon ?? seg.boarding_stop?.stop_lon ?? null;
+      const walkCoords: Array<[number, number]> =
+        fromLat != null && fromLon != null && toLat != null && toLon != null
+          ? [
+              [fromLat, fromLon],
+              [toLat, toLon],
+            ]
+          : [];
+      const walkSpanM =
+        xferPrev.walk_meters && xferPrev.walk_meters > 0
+          ? xferPrev.walk_meters
+          : walkCoords.length === 2
+            ? Math.max(1, Math.round(haversineMeters(walkCoords[0][0], walkCoords[0][1], walkCoords[1][0], walkCoords[1][1])))
+            : 0;
+      const walkStart = arcCursor;
+      arcCursor += walkSpanM;
+      walkingConnectors.push({
+        transferIndex: legIdx - 1,
+        fromGlobalIndex: startGlobal - 1,
+        toGlobalIndex: startGlobal,
+        fromName: xferPrev.from_stop_name,
+        toName: xferPrev.to_stop_name,
+        walkMeters: xferPrev.walk_meters ?? walkSpanM,
+        scheduledWaitMinutes: xferPrev.scheduled_wait_minutes,
+        coordinates: walkCoords,
+        globalStartDistM: walkStart,
+        globalEndDistM: arcCursor,
+      });
+    }
+
+    const legGlobalStart = arcCursor;
+    const legGlobalEnd = legGlobalStart + (legGeo.total_distance_m || 0);
+    arcCursor = legGlobalEnd;
+
     legs.push({
       legIndex: legIdx,
       busNumber,
@@ -280,13 +341,21 @@ export function buildRouteTimeline(
       coordinates: legGeo.coordinates,
       cumDistancesM: legGeo.cum_distances_m,
       totalDistanceM: legGeo.total_distance_m,
+      globalStartDistM: legGlobalStart,
+      globalEndDistM: legGlobalEnd,
       startGlobalIndex: startGlobal,
       endGlobalIndex: endGlobal,
     });
 
-    const xferPrev = getTransferForGap(route, legIdx);
-    const xferNext = getTransferForGap(route, legIdx + 1);
-    const prevOverlap = legIdx > 0 && xferPrev?.same_stop ? 1 : 0;
+    const stopoverNext = stopoverByBeforeSeg.get(legIdx);
+    const stopoverPrev = stopoverByAfterSeg.get(legIdx);
+    if (stopoverPrev && prevOverlap === 1 && stops.length > 0) {
+      const prevStop = stops[stops.length - 1];
+      prevStop.isStopover = true;
+      prevStop.stayMinutes = stopoverPrev.stay_minutes;
+      prevStop.isTransferAlight = false;
+      prevStop.transferNote = `Stay ${stopoverPrev.stay_minutes}m · Next Bus ${busNumber}`;
+    }
 
     for (let localIdx = prevOverlap; localIdx < segLen; localIdx += 1) {
       const globalIdx = startGlobal + localIdx;
@@ -298,8 +367,11 @@ export function buildRouteTimeline(
         allLons.push(lon);
       }
 
+      const distInLeg = gStop?.distance_along_leg_m ?? 0;
       const isTransferBoard = legIdx > 0 && !xferPrev?.same_stop && localIdx === 0;
-      const isTransferAlight = legIdx < route.segments.length - 1 && localIdx === segLen - 1;
+      const isStopoverHere = Boolean(stopoverNext && localIdx === segLen - 1);
+      const isTransferAlight =
+        !isStopoverHere && legIdx < route.segments.length - 1 && localIdx === segLen - 1;
       stops.push({
         globalIndex: globalIdx,
         legIndex: legIdx,
@@ -317,45 +389,23 @@ export function buildRouteTimeline(
         lat,
         lon,
         busNumber,
-        distanceAlongLegM: gStop?.distance_along_leg_m ?? 0,
+        distanceAlongLegM: distInLeg,
+        globalArcDistanceM: legGlobalStart + distInLeg,
         isOrigin: globalIdx === 0,
         isDestination: globalIdx === route.stops.length - 1,
         isTransferAlight,
         isTransferBoard,
-        transferNote: isTransferAlight
-          ? xferNext?.same_stop
-            ? `Change to Bus ${route.segments[legIdx + 1]?.route_short_name || route.segments[legIdx + 1]?.line_name}`
-            : `Get off Bus ${busNumber} · Walk ~${xferNext?.walk_meters ?? 0}m`
-          : isTransferBoard
-            ? `Board Bus ${busNumber}`
-            : undefined,
-      });
-    }
-
-    if (legIdx > 0 && xferPrev && !xferPrev.same_stop) {
-      const prevLegGeo = effectiveGeo.legs[legIdx - 1];
-      const fromGeoStop = prevLegGeo.stops[prevLegGeo.stops.length - 1];
-      const toGeoStop = legGeo.stops[0];
-      const fromLat = fromGeoStop?.lat ?? route.segments[legIdx - 1].alighting_stop?.stop_lat ?? null;
-      const fromLon = fromGeoStop?.lon ?? route.segments[legIdx - 1].alighting_stop?.stop_lon ?? null;
-      const toLat = toGeoStop?.lat ?? seg.boarding_stop?.stop_lat ?? null;
-      const toLon = toGeoStop?.lon ?? seg.boarding_stop?.stop_lon ?? null;
-      const walkCoords: Array<[number, number]> =
-        fromLat != null && fromLon != null && toLat != null && toLon != null
-          ? [
-              [fromLat, fromLon],
-              [toLat, toLon],
-            ]
-          : [];
-      walkingConnectors.push({
-        transferIndex: legIdx - 1,
-        fromGlobalIndex: startGlobal - 1,
-        toGlobalIndex: startGlobal,
-        fromName: xferPrev.from_stop_name,
-        toName: xferPrev.to_stop_name,
-        walkMeters: xferPrev.walk_meters ?? 0,
-        scheduledWaitMinutes: xferPrev.scheduled_wait_minutes,
-        coordinates: walkCoords,
+        isStopover: isStopoverHere,
+        stayMinutes: isStopoverHere ? stopoverNext?.stay_minutes : undefined,
+        transferNote: isStopoverHere
+          ? `Stay ${stopoverNext?.stay_minutes ?? 30}m · Next Bus ${route.segments[legIdx + 1]?.route_short_name || route.segments[legIdx + 1]?.line_name}`
+          : isTransferAlight
+            ? xferNext?.same_stop
+              ? `Change to Bus ${route.segments[legIdx + 1]?.route_short_name || route.segments[legIdx + 1]?.line_name}`
+              : `Get off Bus ${busNumber} · Walk ~${xferNext?.walk_meters ?? 0}m`
+            : isTransferBoard
+              ? `Board Bus ${busNumber}`
+              : undefined,
       });
     }
   });
@@ -423,6 +473,7 @@ export function buildRouteTimeline(
     legs,
     walkingConnectors,
     hasApproximateLeg: legs.some((l) => l.isApproximate),
+    totalArcDistanceM: arcCursor,
     bounds,
   };
 }
@@ -441,6 +492,48 @@ export function getMarkerStateAtSnapshot(
   const maxIdx = Math.max(0, timeline.stops.length - 1);
   if (timeline.stops.length === 0) {
     return { lat: null, lon: null, mode: 'bus', busNumber: '', legIndex: 0, effectiveStopIndex: 0 };
+  }
+
+  if (
+    snapshot.trackingMode === 'gps' &&
+    snapshot.gpsArcDistanceM != null &&
+    Number.isFinite(snapshot.gpsArcDistanceM)
+  ) {
+    const arcM = Math.max(0, snapshot.gpsArcDistanceM);
+    for (const wc of timeline.walkingConnectors) {
+      const startM = wc.globalStartDistM ?? 0;
+      const endM = wc.globalEndDistM ?? 0;
+      if (endM > startM && arcM >= startM && arcM <= endM && wc.coordinates.length >= 2) {
+        const p = Math.max(0, Math.min(1, (arcM - startM) / (endM - startM)));
+        const nextStop = timeline.stops[Math.min(maxIdx, wc.toGlobalIndex)];
+        return {
+          lat: wc.coordinates[0][0] + p * (wc.coordinates[1][0] - wc.coordinates[0][0]),
+          lon: wc.coordinates[0][1] + p * (wc.coordinates[1][1] - wc.coordinates[0][1]),
+          mode: 'walk',
+          busNumber: nextStop?.busNumber || timeline.legs[0]?.busNumber || '',
+          legIndex: nextStop?.legIndex ?? 0,
+          effectiveStopIndex: Math.max(0, Math.min(maxIdx, snapshot.stopIndex)),
+        };
+      }
+    }
+    for (const leg of timeline.legs) {
+      const startM = leg.globalStartDistM ?? 0;
+      const endM = leg.globalEndDistM ?? leg.totalDistanceM;
+      if (arcM <= endM + 1e-3 || leg.legIndex === timeline.legs.length - 1) {
+        const localDist = Math.max(0, Math.min(leg.totalDistanceM, arcM - startM));
+        const pt = interpolatePolylineAtDistance(leg.coordinates, leg.cumDistancesM, localDist);
+        if (pt) {
+          return {
+            lat: pt[0],
+            lon: pt[1],
+            mode: 'bus',
+            busNumber: leg.busNumber,
+            legIndex: leg.legIndex,
+            effectiveStopIndex: Math.max(0, Math.min(maxIdx, snapshot.stopIndex)),
+          };
+        }
+      }
+    }
   }
 
   if (snapshot.isAnimating && snapshot.fromStopIndex < maxIdx) {
@@ -487,5 +580,415 @@ export function getMarkerStateAtSnapshot(
     busNumber: stop.busNumber,
     legIndex: stop.legIndex,
     effectiveStopIndex: settledIdx,
+  };
+}
+
+export const GPS_MAX_ACCURACY_M = 80;
+export const GPS_GEOFENCE_RADIUS_M = 75;
+export const GPS_CONSECUTIVE_FIXES_REQUIRED = 2;
+export const GPS_STAGE1_STOPS = 2;
+export const GPS_STAGE1_DISTANCE_M = 600;
+export const GPS_STAGE2_STOPS = 1;
+export const GPS_STAGE2_DISTANCE_M = 250;
+export const GPS_OVERSHOOT_M = 200;
+export const GPS_OFF_ROUTE_M = 350;
+
+export type GpsSnapResult = {
+  snappedArcDistanceM: number;
+  perpendicularDistanceM: number;
+  currentStopIndex: number;
+  nextStop: TimelineStop | null;
+  stopsRemainingToTarget: number;
+  distanceToTargetStopM: number;
+  targetStop: TimelineStop | null;
+  nearestStopIndex: number;
+  nearestStopDistanceM: number;
+  snappedLat: number | null;
+  snappedLon: number | null;
+};
+
+type ProjectionCandidate = {
+  arcDistanceM: number;
+  perpendicularDistanceM: number;
+  projLat: number;
+  projLon: number;
+};
+
+function projectPointOntoPolyline(
+  lat: number,
+  lng: number,
+  coords: Array<[number, number]>,
+  cumDistancesM: number[],
+  globalOffsetM: number,
+): ProjectionCandidate[] {
+  if (coords.length === 0) return [];
+  if (coords.length === 1) {
+    return [
+      {
+        arcDistanceM: globalOffsetM + (cumDistancesM[0] ?? 0),
+        perpendicularDistanceM: haversineMeters(lat, lng, coords[0][0], coords[0][1]),
+        projLat: coords[0][0],
+        projLon: coords[0][1],
+      },
+    ];
+  }
+
+  const mPerDegLat = 111132.92;
+  const mPerDegLon = 111320 * Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+  const candidates: ProjectionCandidate[] = [];
+
+  for (let i = 0; i < coords.length - 1; i += 1) {
+    const [aLat, aLon] = coords[i];
+    const [bLat, bLon] = coords[i + 1];
+    const ax = (aLon - lng) * mPerDegLon;
+    const ay = (aLat - lat) * mPerDegLat;
+    const bx = (bLon - lng) * mPerDegLon;
+    const by = (bLat - lat) * mPerDegLat;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    const t = lenSq > 1e-9 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq)) : 0;
+    const projLat = aLat + t * (bLat - aLat);
+    const projLon = aLon + t * (bLon - aLon);
+    const perpM = haversineMeters(lat, lng, projLat, projLon);
+    const d0 = cumDistancesM[i] ?? 0;
+    const d1 = cumDistancesM[i + 1] ?? d0 + haversineMeters(aLat, aLon, bLat, bLon);
+    candidates.push({
+      arcDistanceM: globalOffsetM + d0 + t * (d1 - d0),
+      perpendicularDistanceM: perpM,
+      projLat,
+      projLon,
+    });
+  }
+  return candidates;
+}
+
+export function snapGpsToTimeline(
+  timeline: RouteTimeline,
+  lat: number,
+  lng: number,
+  prevArcDistanceM = 0,
+): GpsSnapResult {
+  const safePrev = Math.max(0, Number.isFinite(prevArcDistanceM) ? prevArcDistanceM : 0);
+  if (timeline.stops.length === 0) {
+    return {
+      snappedArcDistanceM: safePrev,
+      perpendicularDistanceM: 0,
+      currentStopIndex: 0,
+      nextStop: null,
+      stopsRemainingToTarget: 0,
+      distanceToTargetStopM: 0,
+      targetStop: null,
+      nearestStopIndex: 0,
+      nearestStopDistanceM: 0,
+      snappedLat: null,
+      snappedLon: null,
+    };
+  }
+
+  const allCandidates: ProjectionCandidate[] = [];
+  for (const leg of timeline.legs) {
+    allCandidates.push(
+      ...projectPointOntoPolyline(
+        lat,
+        lng,
+        leg.coordinates,
+        leg.cumDistancesM,
+        leg.globalStartDistM ?? 0,
+      ),
+    );
+  }
+  for (const wc of timeline.walkingConnectors) {
+    if (wc.coordinates.length >= 2) {
+      const d = wc.walkMeters > 0 ? wc.walkMeters : haversineMeters(
+        wc.coordinates[0][0],
+        wc.coordinates[0][1],
+        wc.coordinates[1][0],
+        wc.coordinates[1][1],
+      );
+      allCandidates.push(
+        ...projectPointOntoPolyline(
+          lat,
+          lng,
+          wc.coordinates,
+          [0, d],
+          wc.globalStartDistM ?? 0,
+        ),
+      );
+    }
+  }
+
+  let best: ProjectionCandidate | null = null;
+  const backwardNoiseTolM = 35;
+  const forwardWindowCandidates = allCandidates.filter(
+    (c) => c.arcDistanceM >= safePrev - backwardNoiseTolM && c.arcDistanceM <= safePrev + 3000,
+  );
+  const forwardAllCandidates = allCandidates.filter((c) => c.arcDistanceM >= safePrev - backwardNoiseTolM);
+  const pool =
+    forwardWindowCandidates.length > 0
+      ? forwardWindowCandidates
+      : forwardAllCandidates.length > 0
+        ? forwardAllCandidates
+        : allCandidates;
+
+  for (const cand of pool) {
+    if (!best || cand.perpendicularDistanceM < best.perpendicularDistanceM) {
+      best = cand;
+    }
+  }
+
+  // Monotonic forward clamp: tolerate minor backward GPS noise without letting marker jump back.
+  const rawArcM = best ? best.arcDistanceM : safePrev;
+  const snappedArcDistanceM = Math.max(safePrev, rawArcM);
+  const perpendicularDistanceM = best ? Math.round(best.perpendicularDistanceM * 10) / 10 : 0;
+
+  let currentStopIndex = 0;
+  for (let i = 0; i < timeline.stops.length; i += 1) {
+    const sArc = timeline.stops[i].globalArcDistanceM ?? timeline.stops[i].distanceAlongLegM;
+    if (sArc <= snappedArcDistanceM + 25) {
+      currentStopIndex = i;
+    }
+  }
+
+  let nearestStopIndex = currentStopIndex;
+  let nearestStopDistanceM = Infinity;
+  for (let i = 0; i < timeline.stops.length; i += 1) {
+    const st = timeline.stops[i];
+    if (st.lat == null || st.lon == null) continue;
+    const d = haversineMeters(lat, lng, st.lat, st.lon);
+    if (d < nearestStopDistanceM) {
+      nearestStopDistanceM = d;
+      nearestStopIndex = i;
+    }
+  }
+  if (!Number.isFinite(nearestStopDistanceM)) nearestStopDistanceM = 0;
+
+  const targetStop =
+    timeline.stops.find(
+      (s) =>
+        s.globalIndex >= currentStopIndex &&
+        (s.isTransferAlight || s.isStopover || s.isDestination),
+    ) || timeline.stops[timeline.stops.length - 1];
+
+  const targetArcM = targetStop.globalArcDistanceM ?? targetStop.distanceAlongLegM;
+  const nextStop =
+    currentStopIndex + 1 < timeline.stops.length ? timeline.stops[currentStopIndex + 1] : null;
+  const stopsRemainingToTarget = Math.max(0, targetStop.globalIndex - currentStopIndex);
+  const distanceToTargetStopM = Math.max(0, Math.round(targetArcM - snappedArcDistanceM));
+
+  return {
+    snappedArcDistanceM,
+    perpendicularDistanceM,
+    currentStopIndex,
+    nextStop,
+    stopsRemainingToTarget,
+    distanceToTargetStopM,
+    targetStop,
+    nearestStopIndex,
+    nearestStopDistanceM: Math.round(nearestStopDistanceM),
+    snappedLat: best?.projLat ?? null,
+    snappedLon: best?.projLon ?? null,
+  };
+}
+
+export type GpsFixInput = {
+  lat: number;
+  lng: number;
+  accuracy?: number | null;
+};
+
+export type GpsProgressEvent =
+  | { type: 'stage1'; stop: TimelineStop; stopsRemaining: number; distanceM: number }
+  | { type: 'stage2'; stop: TimelineStop; stopsRemaining: number; distanceM: number }
+  | { type: 'arrived'; stop: TimelineStop }
+  | { type: 'overshoot'; stop: TimelineStop; overshootMeters: number; suggestedRecoveryStop: TimelineStop }
+  | { type: 'off_route'; perpendicularDistanceM: number; suggestedRecoveryStop: TimelineStop };
+
+export type GpsTrackerState = {
+  arcDistanceM: number;
+  confirmedStopIndex: number;
+  pendingGeofenceStopIndex: number | null;
+  pendingGeofenceCount: number;
+  stage1FiredIndices: number[];
+  stage2FiredIndices: number[];
+  overshootFiredIndices: number[];
+  offRouteFired: boolean;
+  arrived: boolean;
+};
+
+export function createInitialGpsTrackerState(): GpsTrackerState {
+  return {
+    arcDistanceM: 0,
+    confirmedStopIndex: 0,
+    pendingGeofenceStopIndex: null,
+    pendingGeofenceCount: 0,
+    stage1FiredIndices: [],
+    stage2FiredIndices: [],
+    overshootFiredIndices: [],
+    offRouteFired: false,
+    arrived: false,
+  };
+}
+
+export function evaluateGpsProgress(
+  timeline: RouteTimeline,
+  prevState: GpsTrackerState,
+  fix: GpsFixInput,
+  maxAccuracyM = GPS_MAX_ACCURACY_M,
+): {
+  accepted: boolean;
+  state: GpsTrackerState;
+  snap: GpsSnapResult | null;
+  events: GpsProgressEvent[];
+} {
+  if (fix.accuracy != null && Number.isFinite(fix.accuracy) && fix.accuracy > maxAccuracyM) {
+    return { accepted: false, state: prevState, snap: null, events: [] };
+  }
+
+  const snap = snapGpsToTimeline(timeline, fix.lat, fix.lng, prevState.arcDistanceM);
+  const events: GpsProgressEvent[] = [];
+  const lastIdx = Math.max(0, timeline.stops.length - 1);
+
+  let nextConfirmed = prevState.confirmedStopIndex;
+  let nextPendingStop = prevState.pendingGeofenceStopIndex;
+  let nextPendingCount = prevState.pendingGeofenceCount;
+  let nextArrived = prevState.arrived;
+
+  // 2 consecutive fixes within ~75m geofence advance confirmedStopIndex (and detect final arrival).
+  let closestGeofenceStop: TimelineStop | null = null;
+  let closestGeofenceDist = Infinity;
+  for (const st of timeline.stops) {
+    if (st.globalIndex <= prevState.confirmedStopIndex) continue;
+    if (st.lat == null || st.lon == null) continue;
+    const d = haversineMeters(fix.lat, fix.lng, st.lat, st.lon);
+    if (d <= GPS_GEOFENCE_RADIUS_M && d < closestGeofenceDist) {
+      closestGeofenceDist = d;
+      closestGeofenceStop = st;
+    }
+  }
+
+  if (closestGeofenceStop) {
+    if (nextPendingStop === closestGeofenceStop.globalIndex) {
+      nextPendingCount += 1;
+    } else {
+      nextPendingStop = closestGeofenceStop.globalIndex;
+      nextPendingCount = 1;
+    }
+    if (nextPendingCount >= GPS_CONSECUTIVE_FIXES_REQUIRED) {
+      nextConfirmed = closestGeofenceStop.globalIndex;
+      if (nextConfirmed >= lastIdx && !nextArrived) {
+        nextArrived = true;
+        events.push({ type: 'arrived', stop: closestGeofenceStop });
+      }
+    }
+  } else {
+    nextPendingStop = null;
+    nextPendingCount = 0;
+  }
+
+  const nextStage1 = [...prevState.stage1FiredIndices];
+  const nextStage2 = [...prevState.stage2FiredIndices];
+  const nextOvershoot = [...prevState.overshootFiredIndices];
+  let nextOffRoute = prevState.offRouteFired;
+
+  const nearestStop = timeline.stops[snap.nearestStopIndex] || timeline.stops[nextConfirmed] || timeline.stops[0];
+
+  // Off-route check (>350m perpendicular from BMTC polyline)
+  if (snap.perpendicularDistanceM > GPS_OFF_ROUTE_M) {
+    if (!nextOffRoute && nearestStop) {
+      nextOffRoute = true;
+      events.push({
+        type: 'off_route',
+        perpendicularDistanceM: Math.round(snap.perpendicularDistanceM),
+        suggestedRecoveryStop: nearestStop,
+      });
+    }
+  } else {
+    nextOffRoute = false;
+  }
+
+  // Overshoot check (>200m past active transfer, stopover, or destination stop)
+  if (!nextArrived) {
+    const activeTarget =
+      timeline.stops.find(
+        (s) =>
+          s.globalIndex >= prevState.confirmedStopIndex &&
+          (s.isTransferAlight || s.isStopover || s.isDestination),
+      ) || timeline.stops[lastIdx];
+
+    if (activeTarget) {
+      const targetArc = activeTarget.globalArcDistanceM ?? activeTarget.distanceAlongLegM;
+      const overshootM = Math.round(snap.snappedArcDistanceM - targetArc);
+      if (overshootM > GPS_OVERSHOOT_M) {
+        if (!nextOvershoot.includes(activeTarget.globalIndex)) {
+          nextOvershoot.push(activeTarget.globalIndex);
+          events.push({
+            type: 'overshoot',
+            stop: activeTarget,
+            overshootMeters: overshootM,
+            suggestedRecoveryStop: nearestStop || activeTarget,
+          });
+        }
+      } else {
+        // 2-stage pre-arrival alerts before active transfer / stopover / destination
+        const upcomingTarget =
+          timeline.stops.find(
+            (s) =>
+              s.globalIndex > nextConfirmed &&
+              (s.isTransferAlight || s.isStopover || s.isDestination),
+          ) || (nextConfirmed < lastIdx ? timeline.stops[lastIdx] : null);
+
+        if (upcomingTarget) {
+          const upArc = upcomingTarget.globalArcDistanceM ?? upcomingTarget.distanceAlongLegM;
+          const distRem = Math.max(0, Math.round(upArc - snap.snappedArcDistanceM));
+          const stopsRem = Math.max(0, upcomingTarget.globalIndex - nextConfirmed);
+          const hasMovedOrClose = snap.snappedArcDistanceM > 20 || nextConfirmed > 0 || distRem <= GPS_STAGE1_DISTANCE_M;
+
+          if (hasMovedOrClose) {
+            if ((stopsRem <= GPS_STAGE2_STOPS || distRem <= GPS_STAGE2_DISTANCE_M) && !nextStage2.includes(upcomingTarget.globalIndex)) {
+              if (!nextStage1.includes(upcomingTarget.globalIndex)) {
+                nextStage1.push(upcomingTarget.globalIndex);
+              }
+              nextStage2.push(upcomingTarget.globalIndex);
+              events.push({
+                type: 'stage2',
+                stop: upcomingTarget,
+                stopsRemaining: stopsRem,
+                distanceM: distRem,
+              });
+            } else if (
+              (stopsRem <= GPS_STAGE1_STOPS || distRem <= GPS_STAGE1_DISTANCE_M) &&
+              !nextStage1.includes(upcomingTarget.globalIndex) &&
+              !nextStage2.includes(upcomingTarget.globalIndex)
+            ) {
+              nextStage1.push(upcomingTarget.globalIndex);
+              events.push({
+                type: 'stage1',
+                stop: upcomingTarget,
+                stopsRemaining: stopsRem,
+                distanceM: distRem,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    accepted: true,
+    state: {
+      arcDistanceM: snap.snappedArcDistanceM,
+      confirmedStopIndex: nextConfirmed,
+      pendingGeofenceStopIndex: nextPendingStop,
+      pendingGeofenceCount: nextPendingCount,
+      stage1FiredIndices: nextStage1,
+      stage2FiredIndices: nextStage2,
+      overshootFiredIndices: nextOvershoot,
+      offRouteFired: nextOffRoute,
+      arrived: nextArrived,
+    },
+    snap,
+    events,
   };
 }

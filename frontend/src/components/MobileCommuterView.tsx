@@ -13,12 +13,15 @@ import {
   Clock,
   Footprints,
   Info,
+  LocateFixed,
   MapPin,
   Mic,
   MicOff,
   Play,
+  Plus,
   RotateCcw,
   ShieldCheck,
+  Ticket,
   Volume2,
   VolumeX,
   X,
@@ -26,17 +29,23 @@ import {
 import {
   DEMO_VOICE_SHORTCUTS,
   getLanguageConfig,
+  GpsAlertBanner,
   HealthResponse,
   LANGS,
   Language,
+  LastBusWarning,
   NearbyAlternative,
   RouteGeometryResponse,
   RouteOption,
   SimulationSnapshot,
   StopCandidate,
+  TrackingMode,
+  UserLocationPoint,
+  ViaStopInput,
   VoiceDemoShortcut,
   VoiceState,
 } from '../types/transit';
+import { ConductorTicketContext } from './ConductorTicketModal';
 import { GeometryLoadStatus, RouteMapPreview } from './RouteJourneyMap';
 import {
   formatApproximateWalk,
@@ -126,7 +135,8 @@ interface MobileCommuterViewProps {
   onAdvanceStop: () => void;
   voiceState: VoiceState;
   listening: boolean;
-  listeningTarget?: 'full' | 'origin' | 'destination';
+  listeningTarget?: 'full' | 'origin' | 'destination' | 'via';
+  listeningViaIdx?: number | null;
   speaking: boolean;
   voiceEnabled: boolean;
   onToggleVoiceEnabled: () => void;
@@ -136,6 +146,28 @@ interface MobileCommuterViewProps {
   onSpeakGuide: () => void;
   onStopSpeaking: () => void;
   onRunShortcut: (sc: VoiceDemoShortcut) => void;
+  trackingMode?: TrackingMode;
+  onChangeTrackingMode?: (mode: TrackingMode) => void;
+  gpsStatusText?: string;
+  gpsError?: string;
+  gpsAlert?: GpsAlertBanner | null;
+  onTriggerOvershootRecovery?: (stopName: string) => void;
+  userLocation?: UserLocationPoint | null;
+  viaStops?: ViaStopInput[];
+  viaFocusedIdx?: number | null;
+  viaSuggestions?: Record<number, StopCandidate[]>;
+  ambiguousVia?: Record<number, StopCandidate[]>;
+  onAddViaStop?: () => void;
+  onRemoveViaStop?: (idx: number) => void;
+  onViaStopChange?: (idx: number, val: string) => void;
+  onViaStayChange?: (idx: number, mins: number) => void;
+  onViaFocus?: (idx: number | null) => void;
+  onPickViaSuggestion?: (idx: number, s: StopCandidate) => void;
+  onPickAmbiguousVia?: (idx: number, s: StopCandidate) => void;
+  onSpeakViaStop?: (idx?: number | null) => void;
+  lastBusWarning?: LastBusWarning | null;
+  onApplySafeLeaveBy?: (hhmm: string) => void;
+  onOpenConductorCard?: (ctx: ConductorTicketContext) => void;
 }
 
 function getMobileRouteDirectionText(route: RouteOption): string {
@@ -228,6 +260,7 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
   voiceState,
   listening,
   listeningTarget = 'full',
+  listeningViaIdx = null,
   speaking,
   voiceEnabled,
   onToggleVoiceEnabled,
@@ -237,6 +270,28 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
   onSpeakGuide,
   onStopSpeaking,
   onRunShortcut,
+  trackingMode = 'simulated',
+  onChangeTrackingMode,
+  gpsStatusText = '',
+  gpsError = '',
+  gpsAlert = null,
+  onTriggerOvershootRecovery,
+  userLocation = null,
+  viaStops = [],
+  viaFocusedIdx = null,
+  viaSuggestions = {},
+  ambiguousVia = {},
+  onAddViaStop,
+  onRemoveViaStop,
+  onViaStopChange,
+  onViaStayChange,
+  onViaFocus,
+  onPickViaSuggestion,
+  onPickAmbiguousVia,
+  onSpeakViaStop,
+  lastBusWarning = null,
+  onApplySafeLeaveBy,
+  onOpenConductorCard,
 }) => {
   const strings = getLanguageConfig(language);
   const activeRoute = routes[selectedRoute] || routes[0];
@@ -331,10 +386,75 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
     );
   };
 
+  const effectiveLastBusWarning = lastBusWarning || activeRoute?.last_bus_warning || null;
+
   const renderMobileSimulationControls = () => {
     if (!activeRoute) return null;
     return (
       <div className="mobile-sim-panel" data-testid="mobile-pass-sim-controls">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 8 }}>
+          <span className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: '#4A5056' }}>
+            {trackingMode === 'gps' ? 'LIVE DEVICE GPS' : 'TRACKING MODE'}
+          </span>
+          {onChangeTrackingMode && (
+            <div className="lang-pill-switch" role="group" aria-label="Mobile tracking mode">
+              <button
+                type="button"
+                onClick={() => onChangeTrackingMode('simulated')}
+                className={trackingMode === 'simulated' ? 'lang-pill-btn active' : 'lang-pill-btn'}
+                aria-pressed={trackingMode === 'simulated'}
+                style={{ padding: '4px 8px', fontSize: 10.5 }}
+              >
+                Simulated
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeTrackingMode('gps')}
+                className={trackingMode === 'gps' ? 'lang-pill-btn active' : 'lang-pill-btn'}
+                aria-pressed={trackingMode === 'gps'}
+                style={{ padding: '4px 8px', fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <LocateFixed size={11} />
+                <span>Live GPS</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {gpsAlert && (
+          <div
+            className="notice-banner"
+            style={{
+              marginBottom: 8,
+              borderColor: gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#D97706' : '#0F766E',
+              background: gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#FFFBEB' : '#F0FDFA',
+              color: '#111315',
+            }}
+          >
+            <AlertTriangle size={14} color={gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route' ? '#D97706' : '#0F766E'} style={{ flexShrink: 0 }} />
+            <span className="mobile-wrap-text" style={{ flex: 1, fontSize: 11.5 }}>{gpsAlert.message}</span>
+            {(gpsAlert.kind === 'overshoot' || gpsAlert.kind === 'off_route') && onTriggerOvershootRecovery && (
+              <button
+                type="button"
+                onClick={() => {
+                  onTriggerOvershootRecovery(gpsAlert.suggestedRecoveryStop || gpsAlert.stopName);
+                  onChangeMobileTab('recovery');
+                }}
+                className="notice-action-btn"
+              >
+                Reroute
+              </button>
+            )}
+          </div>
+        )}
+
+        {gpsError && (
+          <div className="error-banner" style={{ marginBottom: 8, fontSize: 11.5 }}>
+            <AlertCircle size={14} style={{ flexShrink: 0 }} />
+            <span className="mobile-wrap-text">{gpsError}</span>
+          </div>
+        )}
+
         {!activeJourney ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {journeyCompleted && (
@@ -350,8 +470,8 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                 onClick={onStartJourney}
                 style={{ flex: '1 1 170px', fontSize: 13 }}
               >
-                <Play size={14} fill="currentColor" />
-                <span>Start demo journey</span>
+                {trackingMode === 'gps' ? <LocateFixed size={14} /> : <Play size={14} fill="currentColor" />}
+                <span>{trackingMode === 'gps' ? 'Start Live GPS' : 'Start demo journey'}</span>
               </button>
               <button
                 type="button"
@@ -384,22 +504,39 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                 Stop {stopIndex + 1} of {activeRoute.stops.length}
               </span>
             </div>
+            {trackingMode === 'gps' && gpsStatusText && (
+              <div className="font-mono-code mobile-wrap-text" style={{ fontSize: 10, color: '#0F766E' }}>
+                {gpsStatusText}
+              </div>
+            )}
             {stopIndex + 1 < activeRoute.stops.length && (
               <div className="mobile-wrap-text" style={{ fontSize: 11.5, color: '#4A5056' }}>
                 Next: <strong style={{ color: '#111315' }}>{activeRoute.stops[stopIndex + 1]}</strong>
               </div>
             )}
             <div className="mobile-sim-btn-row">
-              <button
-                type="button"
-                className="cta-terracotta mobile-touch-btn"
-                onClick={onAdvanceStop}
-                aria-busy={isAnimating}
-                style={{ flex: '1 1 170px', fontSize: 13 }}
-              >
-                <span>Simulate next stop</span>
-                <ChevronRight size={15} />
-              </button>
+              {trackingMode === 'gps' ? (
+                <button
+                  type="button"
+                  className="cta-terracotta mobile-touch-btn"
+                  onClick={onStartJourney}
+                  style={{ flex: '1 1 170px', fontSize: 13, background: '#14171A' }}
+                >
+                  <LocateFixed size={14} />
+                  <span>Stop Live GPS</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="cta-terracotta mobile-touch-btn"
+                  onClick={onAdvanceStop}
+                  aria-busy={isAnimating}
+                  style={{ flex: '1 1 170px', fontSize: 13 }}
+                >
+                  <span>Simulate next stop</span>
+                  <ChevronRight size={15} />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => (speaking ? onStopSpeaking() : onSpeakGuide())}
@@ -567,6 +704,156 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Intermediate Via Stops (max 3) */}
+            {!recoveryMode && viaStops.map((via, vIdx) => {
+              const vSuggs = viaSuggestions[vIdx] || [];
+              return (
+                <div key={`mobile-via-${vIdx}`} className="autocomplete-field-wrap">
+                  <div className="mobile-input-well" style={{ borderColor: 'rgba(124,58,237,0.4)', gap: 6 }}>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#7C3AED', flexShrink: 0 }} />
+                    <input
+                      id={`mobile-via-input-${vIdx}`}
+                      className="mobile-stop-input"
+                      value={via.stop}
+                      onFocus={() => onViaFocus?.(vIdx)}
+                      onBlur={() => window.setTimeout(() => onViaFocus?.(null), 200)}
+                      onChange={(e) => onViaStopChange?.(vIdx, e.target.value)}
+                      placeholder={`Via stop ${vIdx + 1}`}
+                      aria-label={`Via stop ${vIdx + 1}`}
+                    />
+                    <select
+                      aria-label={`Stay duration at via stop ${vIdx + 1}`}
+                      value={[30, 60, 120].includes(via.stay_minutes) ? String(via.stay_minutes) : 'custom'}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val !== 'custom') onViaStayChange?.(vIdx, Number(val));
+                      }}
+                      className="font-mono-code"
+                      style={{
+                        border: '1px solid #D8D3C8',
+                        borderRadius: 7,
+                        background: '#FAF8F4',
+                        padding: '3px 5px',
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        color: '#5B21B6',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <option value="30">30m</option>
+                      <option value="60">1h</option>
+                      <option value="120">2h</option>
+                      <option value="custom">{via.stay_minutes}m</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={5}
+                      max={720}
+                      step={5}
+                      value={via.stay_minutes}
+                      onChange={(e) => onViaStayChange?.(vIdx, Math.max(0, Math.min(720, Number(e.target.value) || 0)))}
+                      aria-label={`Custom stay minutes for via stop ${vIdx + 1}`}
+                      className="font-mono-code"
+                      style={{
+                        width: 44,
+                        border: '1px solid #D8D3C8',
+                        borderRadius: 7,
+                        padding: '3px 4px',
+                        fontSize: 10.5,
+                        textAlign: 'center',
+                        flexShrink: 0,
+                      }}
+                    />
+                    {onSpeakViaStop && (
+                      <button
+                        type="button"
+                        onClick={() => onSpeakViaStop(vIdx)}
+                        aria-label={`Speak via stop ${vIdx + 1}`}
+                        className={listening && listeningTarget === 'via' && listeningViaIdx === vIdx ? 'mobile-dest-mic-btn listening' : 'mobile-dest-mic-btn'}
+                        style={{ color: listening && listeningTarget === 'via' && listeningViaIdx === vIdx ? '#FFFFFF' : '#7C3AED' }}
+                      >
+                        <Mic size={14} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onRemoveViaStop?.(vIdx)}
+                      aria-label={`Remove via stop ${vIdx + 1}`}
+                      className="mobile-clear-btn"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+
+                  {viaFocusedIdx === vIdx && !via.stop_id && vSuggs.length > 0 && (
+                    <div className="suggestions-dropdown mobile-suggestions-dropdown" role="listbox" aria-label={`Via stop ${vIdx + 1} suggestions`}>
+                      {vSuggs.map((item) => (
+                        <button
+                          key={item.stop_id}
+                          type="button"
+                          className="suggestion-item"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => onPickViaSuggestion?.(vIdx, item)}
+                        >
+                          <strong className="mobile-wrap-text">{item.stop_name}{item.kannada_name && <em> ({item.kannada_name})</em>}</strong>
+                          <small className="mobile-wrap-text">{formatStopMeta(item) || item.stop_id}</small>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {!recoveryMode && viaStops.length < 3 && onAddViaStop && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <button
+                  type="button"
+                  onClick={onAddViaStop}
+                  className="font-mono-code"
+                  style={{
+                    border: 0,
+                    background: 'transparent',
+                    padding: '2px 4px',
+                    color: '#0F766E',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Plus size={12} />
+                  <span>Add via stop</span>
+                </button>
+                {onSpeakViaStop && (
+                  <button
+                    type="button"
+                    onClick={() => onSpeakViaStop(null)}
+                    aria-label="Add via stop by voice"
+                    className="font-mono-code"
+                    style={{
+                      border: '1px solid rgba(124,58,237,0.35)',
+                      background: listening && listeningTarget === 'via' && listeningViaIdx === null ? '#7C3AED' : '#F5F3FF',
+                      color: listening && listeningTarget === 'via' && listeningViaIdx === null ? '#FFFFFF' : '#5B21B6',
+                      borderRadius: 999,
+                      padding: '2px 8px',
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Mic size={11} />
+                    <span>{listening && listeningTarget === 'via' && listeningViaIdx === null ? 'Listening…' : 'Speak via'}</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Destination */}
             <div ref={destFieldRef} className="autocomplete-field-wrap">
@@ -771,7 +1058,7 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
           </div>
         )}
 
-        {(ambiguousOrigin.length > 0 || ambiguousDest.length > 0) && (
+        {(ambiguousOrigin.length > 0 || ambiguousDest.length > 0 || Object.keys(ambiguousVia).length > 0) && (
           <div ref={ambiguityPanelRef} className="ambiguity-panel mobile-ambiguity-panel">
             {ambiguousOrigin.length > 0 && (
               <div className="ambiguity-group">
@@ -788,6 +1075,25 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                 </div>
               </div>
             )}
+            {Object.entries(ambiguousVia).map(([idxStr, cands]) => {
+              const vIdx = Number(idxStr);
+              if (!cands || cands.length === 0) return null;
+              return (
+                <div key={`amb-via-${vIdx}`} className="ambiguity-group">
+                  <div className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: '#92400E' }}>
+                    CHOOSE EXACT VIA STOP {vIdx + 1}
+                  </div>
+                  <div className="candidate-list">
+                    {cands.map((cand) => (
+                      <button key={cand.stop_id} type="button" className="candidate-card" onClick={() => onPickAmbiguousVia?.(vIdx, cand)}>
+                        <strong className="mobile-wrap-text">{cand.stop_name}</strong>
+                        <small className="mobile-wrap-text">{formatStopMeta(cand) || cand.stop_id}</small>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
             {ambiguousDest.length > 0 && (
               <div className="ambiguity-group">
                 <div className="font-mono-code" style={{ fontSize: 10, fontWeight: 700, color: '#92400E' }}>
@@ -802,6 +1108,23 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                   ))}
                 </div>
               </div>
+            )}
+          </div>
+        )}
+
+        {effectiveLastBusWarning && (
+          <div className="notice-banner" style={{ borderColor: '#D97706', background: '#FFFBEB', color: '#78350F', flexWrap: 'wrap' }}>
+            <AlertTriangle size={15} color="#D97706" style={{ flexShrink: 0 }} />
+            <span className="mobile-wrap-text" style={{ flex: 1, fontSize: 11.5 }}>{effectiveLastBusWarning.message}</span>
+            {effectiveLastBusWarning.latest_safe_leave_by && onApplySafeLeaveBy && (
+              <button
+                type="button"
+                onClick={() => onApplySafeLeaveBy(effectiveLastBusWarning.latest_safe_leave_by!)}
+                className="notice-action-btn"
+                style={{ background: '#B45309' }}
+              >
+                Leave {effectiveLastBusWarning.latest_safe_leave_by}
+              </button>
             )}
           </div>
         )}
@@ -954,17 +1277,50 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                         </div>
                       )}
 
-                      <div style={{ marginTop: 10, borderRadius: 11, background: 'rgba(255,255,255,0.1)', padding: '9px 11px' }}>
-                        <div className="font-mono-code" style={{ fontSize: 9.5, color: 'rgba(255,255,255,0.68)' }}>
-                          BOARDING STOP {leg1?.boarding_stop?.stop_code ? `(#${leg1.boarding_stop.stop_code})` : ''}
-                        </div>
-                        <div className="mobile-wrap-text" style={{ fontSize: 13.5, fontWeight: 700, color: '#FFFFFF', marginTop: 2 }}>
-                          {leg1?.boarding_stop?.stop_name || origin}
-                        </div>
-                        {leg1?.headsign && (
-                          <div className="mobile-wrap-text" style={{ fontSize: 11.5, color: 'rgba(255,255,255,0.78)', marginTop: 2 }}>
-                            Towards {leg1.headsign}
+                      <div style={{ marginTop: 10, borderRadius: 11, background: 'rgba(255,255,255,0.1)', padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div>
+                          <div className="font-mono-code" style={{ fontSize: 9.5, color: 'rgba(255,255,255,0.68)' }}>
+                            BOARDING STOP {leg1?.boarding_stop?.stop_code ? `(#${leg1.boarding_stop.stop_code})` : ''}
                           </div>
+                          <div className="mobile-wrap-text" style={{ fontSize: 13.5, fontWeight: 700, color: '#FFFFFF', marginTop: 2 }}>
+                            {leg1?.boarding_stop?.stop_name || origin}
+                          </div>
+                          {leg1?.headsign && (
+                            <div className="mobile-wrap-text" style={{ fontSize: 11.5, color: 'rgba(255,255,255,0.78)', marginTop: 2 }}>
+                              Towards {leg1.headsign}
+                            </div>
+                          )}
+                        </div>
+                        {leg1 && onOpenConductorCard && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenConductorCard({
+                                segment: leg1,
+                                legFare: activeRoute.fare?.legs[0],
+                                legIndex: 0,
+                                isTransferCovered: activeRoute.fare?.ticket_model === 'single_transfer_ticket',
+                              })
+                            }
+                            className="font-mono-code"
+                            style={{
+                              alignSelf: 'flex-start',
+                              border: '1px solid rgba(255,255,255,0.28)',
+                              background: '#FFFFFF',
+                              color: '#111315',
+                              borderRadius: 8,
+                              padding: '5px 10px',
+                              fontSize: 11,
+                              fontWeight: 700,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <Ticket size={13} color="#E05A2B" />
+                            <span>Show Conductor Card</span>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -988,6 +1344,13 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                       journeyCompleted={journeyCompleted}
                       stopIndex={stopIndex}
                       isAnimating={isAnimating}
+                      trackingMode={trackingMode}
+                      onChangeTrackingMode={onChangeTrackingMode}
+                      gpsStatusText={gpsStatusText}
+                      gpsError={gpsError}
+                      gpsAlert={gpsAlert}
+                      onTriggerOvershootRecovery={onTriggerOvershootRecovery}
+                      userLocation={userLocation}
                       getSimulationSnapshot={getSimulationSnapshot}
                       subscribeSimulation={subscribeSimulation}
                       onStartJourney={onStartJourney}
@@ -1054,6 +1417,7 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                   {mobileSpineStopsOpen && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                       {activeRoute.segments.map((seg, sIdx) => {
+                        const stopover = activeRoute.via_stopovers?.find((v) => v.segment_index_after === sIdx);
                         const xfer =
                           sIdx > 0
                             ? activeRoute.transfers?.[sIdx - 1] ?? (sIdx === 1 ? activeRoute.transfer_details ?? undefined : undefined)
@@ -1065,7 +1429,17 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                           : activeRoute.transfer_stop;
                         return (
                           <div key={`${seg.line_id}-${sIdx}`} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                            {sIdx > 0 && xferLabel && (
+                            {sIdx > 0 && stopover ? (
+                              <div style={{ borderRadius: 10, border: '1px dashed rgba(124,58,237,0.5)', background: '#F5F3FF', padding: 10 }}>
+                                <div className="font-mono-code mobile-wrap-text" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10.5, fontWeight: 700, color: '#5B21B6' }}>
+                                  <Clock size={14} style={{ flexShrink: 0 }} />
+                                  <span>
+                                    STAY {stopover.stay_minutes}M AT {stopover.stop_name}
+                                    {stopover.next_departure_time ? ` · NEXT BUS ${formatDisplayTime(stopover.next_departure_time)}` : ''}
+                                  </span>
+                                </div>
+                              </div>
+                            ) : sIdx > 0 && xferLabel ? (
                               <div style={{ borderRadius: 10, border: '1px solid rgba(217,119,6,0.45)', background: '#FFFBEB', padding: 10 }}>
                                 <div className="font-mono-code mobile-wrap-text" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10.5, fontWeight: 700, color: '#B45309' }}>
                                   <Footprints size={14} style={{ flexShrink: 0 }} />
@@ -1077,16 +1451,48 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
                                   </div>
                                 )}
                               </div>
-                            )}
+                            ) : null}
 
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 13 }}>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 13 }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                                 <span style={{ width: 9, height: 9, borderRadius: '50%', background: sIdx === 0 ? '#0F766E' : '#D97706', flexShrink: 0 }} />
                                 <strong className="mobile-wrap-text">{seg.boarding_stop?.stop_name || seg.stops[0]}</strong>
                               </div>
-                              <span className="font-mono-code" style={{ fontSize: 11, color: '#E05A2B', fontWeight: 700, flexShrink: 0 }}>
-                                {seg.route_short_name || seg.line_name}
-                              </span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span className="font-mono-code" style={{ fontSize: 11, color: '#E05A2B', fontWeight: 700, flexShrink: 0 }}>
+                                  {seg.route_short_name || seg.line_name}
+                                </span>
+                                {onOpenConductorCard && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenConductorCard({
+                                        segment: seg,
+                                        legFare: activeRoute.fare?.legs[sIdx],
+                                        legIndex: sIdx,
+                                        isTransferCovered: activeRoute.fare?.ticket_model === 'single_transfer_ticket',
+                                      })
+                                    }
+                                    className="font-mono-code"
+                                    style={{
+                                      border: '1px solid #14171A',
+                                      background: '#FFFFFF',
+                                      color: '#111315',
+                                      borderRadius: 7,
+                                      padding: '2px 7px',
+                                      fontSize: 10,
+                                      fontWeight: 700,
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    <Ticket size={11} color="#E05A2B" />
+                                    <span>Conductor Card</span>
+                                  </button>
+                                )}
+                              </div>
                             </div>
 
                             <div style={{ marginLeft: 4, borderLeft: '2px dashed #D8D3C8', paddingLeft: 13, display: 'flex', flexDirection: 'column', gap: 6 }}>

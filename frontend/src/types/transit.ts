@@ -2,6 +2,14 @@ export type Language = 'en-IN' | 'hi-IN' | 'kn-IN';
 
 export type VoiceState = 'idle' | 'listening' | 'parsing' | 'speaking';
 
+export type TrackingMode = 'simulated' | 'gps';
+
+export type UserLocationPoint = {
+  lat: number;
+  lng: number;
+  accuracy: number | null;
+};
+
 export type DirectRouteHint = {
   bus_number: string;
   headsign?: string | null;
@@ -116,6 +124,49 @@ export type SimulationSnapshot = {
   toStopIndex: number;
   progress: number;
   isWalking: boolean;
+  trackingMode?: TrackingMode;
+  gpsArcDistanceM?: number | null;
+};
+
+export type GpsAlertBanner = {
+  kind: 'stage1' | 'stage2' | 'arrived' | 'overshoot' | 'off_route';
+  stopName: string;
+  stopNameKn?: string | null;
+  stopsRemaining?: number;
+  distanceM?: number;
+  suggestedRecoveryStop?: string;
+  message: string;
+};
+
+export type ViaStopInput = {
+  stop: string;
+  stop_id: string | null;
+  stay_minutes: number;
+};
+
+export type ViaStopoverSummary = {
+  via_index: number;
+  segment_index_before: number;
+  segment_index_after: number;
+  stop_id: string;
+  stop_name: string;
+  stop_name_kn?: string | null;
+  arrival_time?: string | null;
+  next_departure_time?: string | null;
+  stay_minutes: number;
+  actual_wait_minutes?: number | null;
+  lat?: number | null;
+  lon?: number | null;
+};
+
+export type LastBusWarning = {
+  code: 'PAST_LAST_BUS' | 'LAST_BUS_OF_DAY' | string;
+  message: string;
+  affected_leg_index?: number;
+  stop_name?: string;
+  requested_departure_time?: string;
+  last_departure_time?: string | null;
+  latest_safe_leave_by?: string | null;
 };
 
 export type TransferDetails = {
@@ -130,6 +181,8 @@ export type TransferDetails = {
   scheduled_wait_sec?: number | null;
   walk_meters?: number | null;
   same_stop: boolean;
+  is_stopover?: boolean;
+  stay_minutes?: number;
 };
 
 export type NearbyAlternative = {
@@ -213,10 +266,14 @@ export type RouteOption = {
   pre_board_wait_minutes?: number;
   ride_minutes?: number;
   transfer_wait_minutes?: number;
+  total_stay_minutes?: number;
   scheduled_duration_minutes?: number;
   total_elapsed_from_search_minutes?: number;
   walk_meters?: number;
   fare?: RouteFare;
+  is_multi_stop?: boolean;
+  via_stopovers?: ViaStopoverSummary[];
+  last_bus_warning?: LastBusWarning | null;
 };
 
 export type PlanResponse = {
@@ -224,10 +281,12 @@ export type PlanResponse = {
   destination: string;
   origin_stop?: StopCandidate;
   destination_stop?: StopCandidate;
+  via_stops?: ViaStopoverSummary[];
   service_date?: string;
   departure_time?: string;
   routes: RouteOption[];
   nearby_alternatives?: NearbyAlternative[];
+  last_bus_warning?: LastBusWarning | null;
   mode?: string;
   schedule_note?: string;
   notice?: string;
@@ -288,13 +347,21 @@ export type HealthResponse = {
   message?: string;
 };
 
+export type AmbiguousViaCandidate = {
+  via_index: number;
+  query?: string | null;
+  candidates: StopCandidate[];
+};
+
 export type AmbiguousDetail = {
   code: 'AMBIGUOUS_STOP';
   message: string;
   resolved_origin?: StopCandidate | null;
   resolved_destination?: StopCandidate | null;
+  resolved_via_stops?: Array<StopCandidate | null>;
   origin_candidates?: StopCandidate[];
   destination_candidates?: StopCandidate[];
+  via_candidates?: AmbiguousViaCandidate[];
   service_date?: string | null;
   departure_time?: string | null;
 };

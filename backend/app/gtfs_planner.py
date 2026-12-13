@@ -8,7 +8,6 @@ from difflib import SequenceMatcher
 import math
 from pathlib import Path
 import re
-from statistics import median
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -23,7 +22,6 @@ from app.gtfs_common import (
     format_iso_date,
     format_seconds_hhmm,
     haversine_meters,
-    indic_to_latin,
     is_rr_locality_query,
     normalize_text,
     open_sqlite,
@@ -786,13 +784,20 @@ def _load_stop_dict(conn: Any, stop_ids: set[str]) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _load_pattern_sequences(conn: Any, pattern_ids: list[int]) -> dict[int, list[tuple[int, str, int, int]]]:
+def _load_pattern_sequences(
+    conn: Any,
+    pattern_ids: list[int],
+    seq_cache: Optional[dict[int, list[tuple[int, str, int, int]]]] = None,
+) -> dict[int, list[tuple[int, str, int, int]]]:
     if not pattern_ids:
-        return {}
-    sequences: dict[int, list[tuple[int, str, int, int]]] = defaultdict(list)
-    for start in range(0, len(pattern_ids), 500):
-        chunk = pattern_ids[start : start + 500]
+        return seq_cache if seq_cache is not None else {}
+    sequences = seq_cache if seq_cache is not None else defaultdict(list)
+    missing = [pid for pid in pattern_ids if pid not in sequences]
+    for start in range(0, len(missing), 500):
+        chunk = missing[start : start + 500]
         placeholders = ",".join("?" for _ in chunk)
+        for pid in chunk:
+            sequences.setdefault(pid, [])
         for row in conn.execute(
             f"""
             SELECT pattern_id, stop_sequence, stop_id, pickup_type, drop_off_type
@@ -802,9 +807,7 @@ def _load_pattern_sequences(conn: Any, pattern_ids: list[int]) -> dict[int, list
             """,
             chunk,
         ):
-            sequences[int(row["pattern_id"])].append(
-                (int(row["stop_sequence"]), row["stop_id"], int(row["pickup_type"]), int(row["drop_off_type"]))
-            )
+            sequences[row[0]].append((row[1], row[2], row[3], row[4]))
     return sequences
 
 
@@ -2094,6 +2097,7 @@ def _find_direct_routes(
     depart_after_sec: int = 0,
     depart_after_str: str = "00:00",
     limit: Optional[int] = 3,
+    seq_cache: Optional[dict[int, list[tuple[int, str, int, int]]]] = None,
 ) -> list[dict[str, Any]]:
     svc_list = sorted(active_services)
     placeholders = ",".join("?" for _ in svc_list)
@@ -2124,7 +2128,7 @@ def _find_direct_routes(
         return []
 
     pattern_ids = [int(r["pattern_id"]) for r in rows]
-    sequences = _load_pattern_sequences(conn, pattern_ids)
+    sequences = _load_pattern_sequences(conn, pattern_ids, seq_cache=seq_cache)
 
     parsed_candidates: list[tuple[Any, int, int, int, int, int]] = []
     needed_seqs: dict[int, set[int]] = defaultdict(set)
@@ -2300,6 +2304,7 @@ def _find_transfer_routes(
     depart_after_str: str = "00:00",
     limit: Optional[int] = 3,
     max_arrival_sec: Optional[int] = None,
+    seq_cache: Optional[dict[int, list[tuple[int, str, int, int]]]] = None,
 ) -> list[dict[str, Any]]:
     svc_list = sorted(active_services)
     placeholders = ",".join("?" for _ in svc_list)
@@ -2351,7 +2356,7 @@ def _find_transfer_routes(
     leg1_meta = {int(r["pattern_id"]): r for r in leg1_meta_rows}
     leg2_meta = {int(r["pattern_id"]): r for r in leg2_meta_rows}
     all_pids = list(set(leg1_meta.keys()) | set(leg2_meta.keys()))
-    sequences = _load_pattern_sequences(conn, all_pids)
+    sequences = _load_pattern_sequences(conn, all_pids, seq_cache=seq_cache)
 
     # Map transfer_arr_stop_id -> shortest leg1 options per (pattern_id, transfer_arr_stop_id).
     # Keep per-stop shortest options (and allow alternate arrival indices on loops if needed).
@@ -2459,8 +2464,9 @@ def _find_transfer_routes(
                 if ttype != 3 and t_sid in leg2_by_stop:
                     explicit_transfers[f_sid].append((t_sid, mtt))
 
-    # Build candidate (leg1, leg2, min_wait) combinations sorted by total stops travelled.
-    candidates: list[tuple[int, str, str, str, str, dict[str, Any], dict[str, Any], int]] = []
+    # Collect active transfer pairs and prefetch stop_times BEFORE building l1 x l2 cartesian product.
+    junction_targets: list[tuple[str, list[dict[str, Any]], list[tuple[str, int]]]] = []
+    needed_seqs: dict[int, set[int]] = defaultdict(set)
     for arr_sid, l1_list in leg1_by_stop.items():
         targets: list[tuple[str, int]] = []
         if arr_sid in leg2_by_stop and arr_sid not in forbidden_same_stop:
@@ -2469,40 +2475,17 @@ def _find_transfer_routes(
             targets.append((to_sid, mtt))
         if not targets:
             continue
+        junction_targets.append((arr_sid, l1_list, targets))
+        for l1 in l1_list:
+            needed_seqs[l1["pid"]].add(l1["board_seq"])
+            needed_seqs[l1["pid"]].add(l1["alight_seq"])
+        for board_sid, _min_wait in targets:
+            for l2 in leg2_by_stop.get(board_sid, ()):
+                needed_seqs[l2["pid"]].add(l2["board_seq"])
+                needed_seqs[l2["pid"]].add(l2["alight_seq"])
 
-        for board_sid, min_wait in targets:
-            l2_list = leg2_by_stop.get(board_sid, [])
-            for l1 in l1_list:
-                for l2 in l2_list:
-                    # Never emit a nonsensical self-transfer onto the same route & direction.
-                    if l1["route_id"] == l2["route_id"] and l1["dir"] == l2["dir"]:
-                        continue
-                    total_stops = l1["stops"] + l2["stops"]
-                    candidates.append(
-                        (total_stops, l1["bus"], l2["bus"], arr_sid, board_sid, l1, l2, min_wait)
-                    )
-
-    if not candidates:
+    if not junction_targets:
         return []
-
-    candidates.sort(
-        key=lambda c: (
-            c[0],
-            c[1],
-            c[2],
-            c[3],
-            c[4],
-            tuple(c[5]["stop_ids"]),
-            tuple(c[6]["stop_ids"]),
-        )
-    )
-
-    needed_seqs: dict[int, set[int]] = defaultdict(set)
-    for _total_stops, _b1, _b2, _arr_sid, _board_sid, l1, l2, _min_wait in candidates:
-        needed_seqs[l1["pid"]].add(l1["board_seq"])
-        needed_seqs[l1["pid"]].add(l1["alight_seq"])
-        needed_seqs[l2["pid"]].add(l2["board_seq"])
-        needed_seqs[l2["pid"]].add(l2["alight_seq"])
 
     batch = _batch_fetch_pattern_stop_times(
         conn,
@@ -2568,77 +2551,124 @@ def _find_transfer_routes(
         leg2_prep_cache[key] = val
         return val
 
+    # Pre-filter active legs per board_sid once so dead patterns never form pairs.
+    leg2_active_by_stop: dict[str, tuple[list[tuple[dict[str, Any], tuple[list[tuple[str, int, str, int, str]], list[int], list[int], list[Optional[int]], int, int]]], int]] = {}
+    for _arr_sid, _l1_list, targets in junction_targets:
+        for board_sid, _min_wait in targets:
+            if board_sid in leg2_active_by_stop:
+                continue
+            active_l2: list[tuple[dict[str, Any], tuple[list[tuple[str, int, str, int, str]], list[int], list[int], list[Optional[int]], int, int]]] = []
+            max_dep2 = -1
+            for l2 in leg2_by_stop.get(board_sid, ()):
+                p2 = get_leg2_prep(l2)
+                if p2 is not None:
+                    active_l2.append((l2, p2))
+                    if p2[1][-1] > max_dep2:
+                        max_dep2 = p2[1][-1]
+            leg2_active_by_stop[board_sid] = (active_l2, max_dep2)
+
     # Note: for total_count on day when min_time_sec > 0, query un-time-filtered count only for the winning top legs!
-    # Pass 1: exact O(log M) earliest-arrival lower-bound scoring across all structural pairs.
+    # Pass 1: exact O(log M) earliest-arrival lower-bound scoring across all surviving active pairs.
     prelim_by_bus_pair: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for total_stops, _bus1, _bus2, arr_sid, board_sid, l1, l2, min_wait in candidates:
-        p1 = get_leg1_prep(l1)
-        if p1 is None:
-            continue
-        p2 = get_leg2_prep(l2)
-        if p2 is None:
-            continue
-
-        elig1, min_arr1, _l1_all_filtered, l1_from_time = p1
-        elig2, deps2, suf1, suf2, _l2_all_filtered, l2_from_time = p2
-
-        req_lb = min_arr1 + min_wait
-        idx_lb = bisect_left(deps2, req_lb)
-        if idx_lb >= len(elig2):
-            continue
-        lb_arr = elig2[suf1[idx_lb]][3]
-        if max_arrival_sec is not None and lb_arr >= max_arrival_sec:
+    for arr_sid, l1_list, targets in junction_targets:
+        active_l1: list[tuple[dict[str, Any], tuple[list[tuple[str, int, str, int, str]], int, int, int]]] = []
+        for l1 in l1_list:
+            p1 = get_leg1_prep(l1)
+            if p1 is not None:
+                active_l1.append((l1, p1))
+        if not active_l1:
             continue
 
-        # Exact pair selection over elig1 using prebuilt suffix minimum array (O(len(elig1) log len(elig2))).
-        best_pair: Optional[tuple[tuple[str, int, str, int, str], tuple[str, int, str, int, str]]] = None
-        best_score: Optional[tuple[int, int, int, str, str]] = None
-        for t1 in elig1:
-            req_dep = t1[3] + min_wait
-            idx = bisect_left(deps2, req_dep)
-            if idx >= len(elig2):
+        for board_sid, min_wait in targets:
+            active_l2, max_dep2 = leg2_active_by_stop.get(board_sid, ([], -1))
+            if not active_l2:
                 continue
-            j: Optional[int] = suf1[idx]
-            if j is not None and elig2[j][0] == t1[0]:
-                j = suf2[idx]
-            if j is None:
-                continue
-            t2 = elig2[j]
-            if max_arrival_sec is not None and t2[3] >= max_arrival_sec:
-                continue
-            wait_sec = t2[1] - t1[3]
-            sc = (t2[3], wait_sec, t1[1], t1[0], t2[0])
-            if best_score is None or sc < best_score:
-                best_score = sc
-                best_pair = (t1, t2)
+            walk_flag = 0 if arr_sid == board_sid else 1
+            for l1, p1 in active_l1:
+                elig1, min_arr1, _l1_all_filtered, l1_from_time = p1
+                req_lb = min_arr1 + min_wait
+                if req_lb > max_dep2:
+                    continue
+                for l2, p2 in active_l2:
+                    # Never emit a nonsensical self-transfer onto the same route & direction.
+                    if l1["route_id"] == l2["route_id"] and l1["dir"] == l2["dir"]:
+                        continue
+                    elig2, deps2, suf1, suf2, _l2_all_filtered, l2_from_time = p2
+                    max_dep_this = deps2[-1]
+                    if req_lb > max_dep_this:
+                        continue
+                    idx_lb = bisect_left(deps2, req_lb)
+                    if idx_lb >= len(elig2):
+                        continue
+                    lb_arr = elig2[suf1[idx_lb]][3]
+                    if max_arrival_sec is not None and lb_arr >= max_arrival_sec:
+                        continue
 
-        if best_pair is None:
-            continue
+                    total_stops = l1["stops"] + l2["stops"]
+                    bus_pair_sig = (l1["bus"], l1["dir"], l2["bus"], l2["dir"])
+                    prev = prelim_by_bus_pair.get(bus_pair_sig)
+                    if prev is not None:
+                        if lb_arr > prev["arr_sec"]:
+                            continue
+                        if lb_arr == prev["arr_sec"] and (walk_flag, total_stops) > (prev["walk_meters"], prev["total_stops"]):
+                            continue
 
-        t1_c, t2_c = best_pair
-        bus_pair_sig = (l1["bus"], l1["dir"], l2["bus"], l2["dir"])
-        entry = {
-            "total_stops": total_stops,
-            "arr_sec": t2_c[3],
-            "dep_sec": t1_c[1],
-            "wait_sec": t2_c[1] - t1_c[3],
-            "walk_meters": 0 if arr_sid == board_sid else 1,
-            "l1": l1,
-            "l2": l2,
-            "t1": t1_c,
-            "t2": t2_c,
-            "l1_from_time": l1_from_time,
-            "l2_from_time": l2_from_time,
-            "arr_sid": arr_sid,
-            "board_sid": board_sid,
-            "min_wait": min_wait,
-        }
-        prev = prelim_by_bus_pair.get(bus_pair_sig)
-        if prev is None or (
-            (entry["arr_sec"], entry["walk_meters"], entry["total_stops"], entry["wait_sec"], entry["dep_sec"], arr_sid, board_sid)
-            < (prev["arr_sec"], prev["walk_meters"], prev["total_stops"], prev["wait_sec"], prev["dep_sec"], prev["arr_sid"], prev["board_sid"])
-        ):
-            prelim_by_bus_pair[bus_pair_sig] = entry
+                    # Exact pair selection over elig1 using prebuilt suffix minimum array (O(len(elig1) log len(elig2))).
+                    best_pair: Optional[tuple[tuple[str, int, str, int, str], tuple[str, int, str, int, str]]] = None
+                    best_score: Optional[tuple[int, int, int, str, str]] = None
+                    for t1 in elig1:
+                        req_dep = t1[3] + min_wait
+                        if req_dep > max_dep_this:
+                            continue
+                        idx = bisect_left(deps2, req_dep)
+                        if idx >= len(elig2):
+                            continue
+                        j: Optional[int] = suf1[idx]
+                        if j is not None and elig2[j][0] == t1[0]:
+                            j = suf2[idx]
+                        if j is None:
+                            continue
+                        t2 = elig2[j]
+                        if max_arrival_sec is not None and t2[3] >= max_arrival_sec:
+                            continue
+                        if best_score is not None and t2[3] > best_score[0]:
+                            continue
+                        wait_sec = t2[1] - t1[3]
+                        sc = (t2[3], wait_sec, t1[1], t1[0], t2[0])
+                        if best_score is None or sc < best_score:
+                            best_score = sc
+                            best_pair = (t1, t2)
+
+                    if best_pair is None:
+                        continue
+
+                    t1_c, t2_c = best_pair
+                    entry = {
+                        "total_stops": total_stops,
+                        "arr_sec": t2_c[3],
+                        "dep_sec": t1_c[1],
+                        "wait_sec": t2_c[1] - t1_c[3],
+                        "walk_meters": walk_flag,
+                        "l1": l1,
+                        "l2": l2,
+                        "t1": t1_c,
+                        "t2": t2_c,
+                        "l1_from_time": l1_from_time,
+                        "l2_from_time": l2_from_time,
+                        "arr_sid": arr_sid,
+                        "board_sid": board_sid,
+                        "min_wait": min_wait,
+                    }
+                    if prev is None:
+                        prelim_by_bus_pair[bus_pair_sig] = entry
+                    else:
+                        new_cmp = (entry["arr_sec"], entry["walk_meters"], entry["total_stops"], entry["wait_sec"], entry["dep_sec"], arr_sid, board_sid)
+                        old_cmp = (prev["arr_sec"], prev["walk_meters"], prev["total_stops"], prev["wait_sec"], prev["dep_sec"], prev["arr_sid"], prev["board_sid"])
+                        if new_cmp < old_cmp or (
+                            new_cmp == old_cmp
+                            and (tuple(l1["stop_ids"]), tuple(l2["stop_ids"])) < (tuple(prev["l1"]["stop_ids"]), tuple(prev["l2"]["stop_ids"]))
+                        ):
+                            prelim_by_bus_pair[bus_pair_sig] = entry
 
     if not prelim_by_bus_pair:
         return []
@@ -2860,6 +2890,7 @@ def _find_two_transfer_routes(
     depart_after_sec: int = 0,
     depart_after_str: str = "00:00",
     limit: Optional[int] = 3,
+    seq_cache: Optional[dict[int, list[tuple[int, str, int, int]]]] = None,
 ) -> list[dict[str, Any]]:
     """Find feasible 2-transfer (3-leg) GTFS routes ranked by destination arrival when direct and 1-transfer paths are absent."""
     svc_list = sorted(active_services)
@@ -2867,6 +2898,30 @@ def _find_two_transfer_routes(
 
     def fetch_touching(stop_id: str, is_pickup: bool) -> list[Any]:
         col = "ps.pickup_type != 1" if is_pickup else "ps.drop_off_type != 1"
+        if depart_after_sec > 0:
+            time_col = "st.departure_sec >= ?" if is_pickup else "st.arrival_sec >= ?"
+            return conn.execute(
+                f"""
+                SELECT DISTINCT
+                    p.pattern_id, p.route_id, p.direction_id, p.trip_headsign,
+                    r.route_short_name, r.route_long_name, r.route_desc
+                FROM pattern_stops ps
+                JOIN patterns p ON p.pattern_id = ps.pattern_id
+                JOIN routes r ON r.route_id = p.route_id
+                WHERE ps.stop_id = ?
+                  AND {col}
+                  AND EXISTS (
+                    SELECT 1
+                    FROM stop_times st
+                    JOIN trips t ON t.trip_id = st.trip_id
+                    WHERE st.stop_id = ps.stop_id
+                      AND t.pattern_id = p.pattern_id
+                      AND t.service_id IN ({svc_ph})
+                      AND {time_col}
+                  )
+                """,
+                [stop_id, *svc_list, depart_after_sec],
+            ).fetchall()
         return conn.execute(
             f"""
             SELECT DISTINCT
@@ -2895,7 +2950,7 @@ def _find_two_transfer_routes(
 
     leg1_meta = {int(r["pattern_id"]): r for r in leg1_meta_rows}
     leg3_meta = {int(r["pattern_id"]): r for r in leg3_meta_rows}
-    seqs13 = _load_pattern_sequences(conn, list(set(leg1_meta.keys()) | set(leg3_meta.keys())))
+    seqs13 = _load_pattern_sequences(conn, list(set(leg1_meta.keys()) | set(leg3_meta.keys())), seq_cache=seq_cache)
 
     leg1_by_arr: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for pid, meta in leg1_meta.items():
@@ -3079,7 +3134,7 @@ def _find_two_transfer_routes(
     if not mid_meta:
         return []
 
-    mid_seqs = _load_pattern_sequences(conn, list(mid_meta.keys()))
+    mid_seqs = _load_pattern_sequences(conn, list(mid_meta.keys()), seq_cache=seq_cache)
     b2_set = set(b2_stop_list)
     a2_set = set(a2_stop_list)
 
@@ -3170,8 +3225,9 @@ def _find_two_transfer_routes(
         )
     )
 
+    candidates_window = candidates[:1000]
     needed_seqs: dict[int, set[int]] = defaultdict(set)
-    for item in candidates[:600]:
+    for item in candidates_window:
         _, _b1, _b2, _b3, l1, l2, l3, _a1, _b2s, _m1, _a2, _b3s, _m2 = item
         needed_seqs[l1["pid"]].add(l1["board_seq"])
         needed_seqs[l1["pid"]].add(l1["alight_seq"])
@@ -3180,23 +3236,26 @@ def _find_two_transfer_routes(
         needed_seqs[l3["pid"]].add(l3["board_seq"])
         needed_seqs[l3["pid"]].add(l3["alight_seq"])
 
-    batch = _batch_fetch_pattern_stop_times(conn, needed_seqs, active_services)
+    batch = _batch_fetch_pattern_stop_times(
+        conn,
+        needed_seqs,
+        active_services,
+        min_time_sec=depart_after_sec,
+    )
     leg_trips_cache: dict[tuple[int, int, int], list[tuple[str, int, str, int, str]]] = {}
 
     def get_trips(leg: dict[str, Any]) -> list[tuple[str, int, str, int, str]]:
         key = (leg["pid"], leg["board_seq"], leg["alight_seq"])
         cached = leg_trips_cache.get(key)
         if cached is None:
-            cached = _leg_trips_from_batch(batch, leg["pid"], leg["board_seq"], leg["alight_seq"])
-            if not cached and leg["pid"] not in needed_seqs:
-                cached = _fetch_leg_trips(conn, leg["pid"], leg["board_seq"], leg["alight_seq"], active_services)
+            cached = [t for t in _leg_trips_from_batch(batch, leg["pid"], leg["board_seq"], leg["alight_seq"]) if t[1] >= depart_after_sec]
             leg_trips_cache[key] = cached
         return cached
 
     verified: dict[tuple[Any, ...], dict[str, Any]] = {}
     inspected = 0
 
-    for item in candidates:
+    for item in candidates_window:
         total_stops, _b1, _b2, _b3, l1, l2, l3, arr1_sid, b2_sid, min_wait1, a2_sid, b3_sid, min_wait2 = item
         if inspected >= 600 and verified:
             break
@@ -3204,15 +3263,9 @@ def _find_two_transfer_routes(
         bus_triple_sig = (l1["bus"], l1["dir"], l2["bus"], l2["dir"], l3["bus"], l3["dir"])
         inspected += 1
 
-        trips1_all = get_trips(l1)
-        trips2_all = get_trips(l2)
-        trips3_all = get_trips(l3)
-        if not trips1_all or not trips2_all or not trips3_all:
-            continue
-
-        trips1 = [t for t in trips1_all if t[1] >= depart_after_sec]
-        trips2 = [t for t in trips2_all if t[1] >= depart_after_sec]
-        trips3 = sorted([t for t in trips3_all if t[1] >= depart_after_sec], key=lambda t: (t[1], t[3], t[0]))
+        trips1 = get_trips(l1)
+        trips2 = get_trips(l2)
+        trips3 = get_trips(l3)
         if not trips1 or not trips2 or not trips3:
             continue
 
@@ -3277,11 +3330,11 @@ def _find_two_transfer_routes(
             "t1": t1_c,
             "t2": t2_c,
             "t3": t3_c,
-            "l1_count": len(trips1_all),
+            "l1_count": len(trips1),
             "l1_from_time": len(trips1),
-            "l2_count": len(trips2_all),
+            "l2_count": len(trips2),
             "l2_from_time": len(trips2),
-            "l3_count": len(trips3_all),
+            "l3_count": len(trips3),
             "l3_from_time": len(trips3),
             "arr1_sid": arr1_sid,
             "b2_sid": b2_sid,
@@ -3317,6 +3370,17 @@ def _find_two_transfer_routes(
     )
     if limit is not None:
         ordered = ordered[:limit]
+
+    if depart_after_sec > 0:
+        full_day_counts_3: dict[tuple[int, int, int], int] = {}
+        for v in ordered:
+            for leg, cnt_key in ((v["l1"], "l1_count"), (v["l2"], "l2_count"), (v["l3"], "l3_count")):
+                lk = (leg["pid"], leg["board_seq"], leg["alight_seq"])
+                if lk not in full_day_counts_3:
+                    full_day_counts_3[lk] = len(
+                        _fetch_leg_trips(conn, leg["pid"], leg["board_seq"], leg["alight_seq"], active_services)
+                    )
+                v[cnt_key] = full_day_counts_3[lk]
 
     needed_stops: set[str] = set()
     for v in ordered:
@@ -3532,6 +3596,7 @@ def _find_nearby_alternatives(
     depart_after_sec: int = 0,
     depart_after_str: str = "00:00",
     baseline_best: Optional[dict[str, Any]] = None,
+    seq_cache: Optional[dict[int, list[tuple[int, str, int, int]]]] = None,
 ) -> list[dict[str, Any]]:
     """Suggest verified opposite-side platforms or nearby walkable stops offering earlier arrival or fewer transfers."""
     orig_near = _find_nearby_stops(conn, origin_stop, max_walk_meters=550)
@@ -3571,6 +3636,7 @@ def _find_nearby_alternatives(
 
     candidate_pairs.sort(key=lambda item: (item[0], item[1]))
     suggestions: list[dict[str, Any]] = []
+    two_xfer_checks = 0
 
     for _prio, total_walk, alt_o, o_walk, o_rel, alt_d, d_walk, d_rel in candidate_pairs[:12]:
         # Verify origin walking buffer before boarding; arrival walk is added to total destination arrival comparison.
@@ -3590,6 +3656,7 @@ def _find_nearby_alternatives(
             depart_after_sec=eff_dep_sec,
             depart_after_str=eff_dep_str,
             limit=3,
+            seq_cache=seq_cache,
         )
         if not alt_routes and max_transfer_allowed >= 1:
             alt_routes = _find_transfer_routes(
@@ -3602,8 +3669,10 @@ def _find_nearby_alternatives(
                 depart_after_sec=eff_dep_sec,
                 depart_after_str=eff_dep_str,
                 limit=3,
+                seq_cache=seq_cache,
             )
-        if not alt_routes and max_transfer_allowed >= 2:
+        if not alt_routes and max_transfer_allowed >= 2 and two_xfer_checks < 1 and not suggestions:
+            two_xfer_checks += 1
             alt_routes = _find_two_transfer_routes(
                 conn,
                 alt_o.stop_id,
@@ -3614,6 +3683,7 @@ def _find_nearby_alternatives(
                 depart_after_sec=eff_dep_sec,
                 depart_after_str=eff_dep_str,
                 limit=3,
+                seq_cache=seq_cache,
             )
         if not alt_routes:
             continue
@@ -3892,6 +3962,7 @@ def plan_journey(
     _, iso_date, active_services, depart_after_sec, depart_after_str = resolve_departure_context(
         conn, service_date, departure_time
     )
+    seq_cache: dict[int, list[tuple[int, str, int, int]]] = {}
 
     direct_routes = _find_direct_routes(
         conn,
@@ -3903,6 +3974,7 @@ def plan_journey(
         depart_after_sec=depart_after_sec,
         depart_after_str=depart_after_str,
         limit=10,
+        seq_cache=seq_cache,
     )
     direct_arr_cap: Optional[int] = None
     if len(direct_routes) >= 3:
@@ -3919,6 +3991,7 @@ def plan_journey(
         depart_after_str=depart_after_str,
         limit=3,
         max_arrival_sec=direct_arr_cap,
+        seq_cache=seq_cache,
     )
 
     combined = direct_routes + transfer_routes
@@ -3946,6 +4019,7 @@ def plan_journey(
             depart_after_sec=depart_after_sec,
             depart_after_str=depart_after_str,
             limit=3,
+            seq_cache=seq_cache,
         )
         routes = two_xfer[:3]
         nearby_alternatives = _find_nearby_alternatives(
@@ -3959,6 +4033,7 @@ def plan_journey(
             depart_after_sec=depart_after_sec,
             depart_after_str=depart_after_str,
             baseline_best=routes[0] if routes else None,
+            seq_cache=seq_cache,
         )
     elif (
         routes[0]["transfer_count"] > 0
@@ -3976,6 +4051,7 @@ def plan_journey(
             depart_after_sec=depart_after_sec,
             depart_after_str=depart_after_str,
             baseline_best=routes[0],
+            seq_cache=seq_cache,
         )
 
     if not routes:
@@ -4018,3 +4094,560 @@ def plan_journey(
     if nearby_alternatives:
         payload["nearby_alternatives"] = nearby_alternatives
     return payload
+
+
+def _find_latest_feasible_departure_sec(
+    conn: Any,
+    from_stop_id: str,
+    to_stop_id: str,
+    active_services: set[str],
+    iso_date: str,
+) -> Optional[int]:
+    """Find the latest scheduled departure (seconds since midnight) from from_stop_id to to_stop_id on iso_date."""
+    if not active_services:
+        return None
+    svc_placeholders = ",".join("?" for _ in active_services)
+    svc_params = sorted(active_services)
+
+    # Fast path: check all direct pattern pairs serving from_stop_id -> to_stop_id.
+    direct_rows = conn.execute(
+        f"""
+        SELECT MAX(st1.departure_sec) AS max_dep
+        FROM pattern_stops ps1
+        JOIN pattern_stops ps2
+          ON ps2.pattern_id = ps1.pattern_id
+         AND ps2.stop_sequence > ps1.stop_sequence
+        JOIN trips t
+          ON t.pattern_id = ps1.pattern_id
+        JOIN stop_times st1
+          ON st1.trip_id = t.trip_id
+         AND st1.stop_sequence = ps1.stop_sequence
+        JOIN stop_times st2
+          ON st2.trip_id = t.trip_id
+         AND st2.stop_sequence = ps2.stop_sequence
+        WHERE ps1.stop_id = ?
+          AND ps2.stop_id = ?
+          AND ps1.pickup_type != 1
+          AND ps2.drop_off_type != 1
+          AND st1.departure_sec IS NOT NULL
+          AND st2.arrival_sec IS NOT NULL
+          AND t.service_id IN ({svc_placeholders})
+        """,
+        [from_stop_id, to_stop_id, *svc_params],
+    ).fetchone()
+    if direct_rows and direct_rows["max_dep"] is not None:
+        return int(direct_rows["max_dep"])
+
+    # Fallback: binary-search distinct departure times at from_stop_id for 1-transfer/2-transfer connections.
+    dep_rows = conn.execute(
+        f"""
+        SELECT DISTINCT st.departure_sec
+        FROM stop_times st
+        JOIN trips t ON t.trip_id = st.trip_id
+        WHERE st.stop_id = ?
+          AND st.pickup_type != 1
+          AND st.departure_sec IS NOT NULL
+          AND t.service_id IN ({svc_placeholders})
+        ORDER BY st.departure_sec ASC
+        """,
+        [from_stop_id, *svc_params],
+    ).fetchall()
+    dep_secs = [int(r["departure_sec"]) for r in dep_rows]
+    if not dep_secs:
+        return None
+
+    def _can_reach(dep_sec: int) -> bool:
+        dep_hhmm = f"{dep_sec // 3600:02d}:{(dep_sec % 3600) // 60:02d}:{dep_sec % 60:02d}"
+        if _find_direct_routes(
+            conn, from_stop_id, to_stop_id, active_services, iso_date,
+            depart_after_sec=dep_sec, depart_after_str=dep_hhmm[:5], limit=1,
+        ):
+            return True
+        if _find_transfer_routes(
+            conn, from_stop_id, to_stop_id, active_services, iso_date,
+            depart_after_sec=dep_sec, depart_after_str=dep_hhmm[:5], limit=1,
+        ):
+            return True
+        return False
+
+    if not _can_reach(dep_secs[0]):
+        return None
+
+    lo = 0
+    hi = len(dep_secs) - 1
+    best_sec = dep_secs[0]
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _can_reach(dep_secs[mid]):
+            best_sec = dep_secs[mid]
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_sec
+
+
+def _stitch_multi_stop_itinerary(
+    leg_routes: list[dict[str, Any]],
+    via_stops_resolved: list[StopRecord],
+    via_inputs: list[dict[str, Any]],
+    depart_after_sec: int,
+    last_bus_warning: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Stitch sequential leg RouteOptions and via-stop dwell gaps into one unified RouteOption."""
+    all_segments: list[dict[str, Any]] = []
+    all_transfers: list[dict[str, Any]] = []
+    via_stopovers: list[dict[str, Any]] = []
+    combined_stops: list[str] = []
+    combined_stops_kn: list[str] = []
+    combined_leg_fares: list[dict[str, Any]] = []
+
+    total_ride_minutes = 0
+    total_stay_minutes = sum(int(v.get("stay_minutes") or 0) for v in via_inputs)
+    total_walk_meters = 0.0
+    total_transfer_wait = 0
+
+    for leg_idx, lroute in enumerate(leg_routes):
+        segs = lroute.get("segments") or []
+        xfers = lroute.get("transfers") or ([] if not lroute.get("transfer_details") else [lroute["transfer_details"]])
+        seg_offset = len(all_segments)
+
+        if leg_idx > 0:
+            prev_route = leg_routes[leg_idx - 1]
+            prev_segs = prev_route.get("segments") or []
+            via_stop = via_stops_resolved[leg_idx - 1]
+            stay_min = int(via_inputs[leg_idx - 1].get("stay_minutes") or 0)
+            arr_sec = prev_route.get("arrival_sec")
+            dep_sec = lroute.get("departure_sec")
+            actual_wait_min = (
+                max(0, round((int(dep_sec) - int(arr_sec)) / 60))
+                if arr_sec is not None and dep_sec is not None
+                else stay_min
+            )
+            all_transfers.append(
+                {
+                    "from_stop_id": via_stop.stop_id,
+                    "from_stop_name": via_stop.stop_name,
+                    "from_stop_kn": via_stop.kannada_name or via_stop.stop_name,
+                    "to_stop_id": via_stop.stop_id,
+                    "to_stop_name": via_stop.stop_name,
+                    "to_stop_kn": via_stop.kannada_name or via_stop.stop_name,
+                    "min_transfer_time": stay_min * 60,
+                    "scheduled_wait_minutes": actual_wait_min,
+                    "scheduled_wait_sec": (int(dep_sec) - int(arr_sec)) if arr_sec is not None and dep_sec is not None else stay_min * 60,
+                    "walk_meters": 0,
+                    "same_stop": True,
+                    "is_stopover": True,
+                    "stay_minutes": stay_min,
+                }
+            )
+            via_stopovers.append(
+                {
+                    "via_index": leg_idx - 1,
+                    "segment_index_before": max(0, seg_offset - 1),
+                    "segment_index_after": seg_offset,
+                    "stop_id": via_stop.stop_id,
+                    "stop_name": via_stop.stop_name,
+                    "stop_name_kn": via_stop.kannada_name,
+                    "arrival_time": prev_route.get("arrival_time"),
+                    "next_departure_time": lroute.get("departure_time"),
+                    "stay_minutes": stay_min,
+                    "actual_wait_minutes": actual_wait_min,
+                    "lat": via_stop.stop_lat,
+                    "lon": via_stop.stop_lon,
+                }
+            )
+
+        for local_s_idx, seg in enumerate(segs):
+            if local_s_idx > 0:
+                xfer = xfers[local_s_idx - 1] if local_s_idx - 1 < len(xfers) else None
+                if xfer:
+                    all_transfers.append(xfer)
+                    total_walk_meters += float(xfer.get("walk_meters") or 0)
+                    if xfer.get("scheduled_wait_minutes") is not None:
+                        total_transfer_wait += int(xfer["scheduled_wait_minutes"])
+
+            seg_stops = list(seg.get("stops") or [])
+            seg_stops_kn = list(seg.get("stops_kn") or seg_stops)
+            if all_segments:
+                last_xfer = all_transfers[-1] if all_transfers else None
+                skip_first = bool(last_xfer and last_xfer.get("same_stop"))
+                combined_stops.extend(seg_stops[1:] if skip_first else seg_stops)
+                combined_stops_kn.extend(seg_stops_kn[1:] if skip_first else seg_stops_kn)
+            else:
+                combined_stops.extend(seg_stops)
+                combined_stops_kn.extend(seg_stops_kn)
+
+            all_segments.append(seg)
+
+        total_ride_minutes += int(lroute.get("ride_minutes") or 0)
+
+        for lf in (lroute.get("fare") or {}).get("legs") or []:
+            lf_copy = dict(lf)
+            lf_copy["leg_index"] = len(combined_leg_fares)
+            combined_leg_fares.append(lf_copy)
+
+    first_route = leg_routes[0]
+    last_route = leg_routes[-1]
+    first_dep_sec = first_route.get("departure_sec")
+    last_arr_sec = last_route.get("arrival_sec")
+    pre_board_wait = (
+        max(0, round((int(first_dep_sec) - depart_after_sec) / 60))
+        if first_dep_sec is not None
+        else 0
+    )
+    sched_duration = (
+        max(0, round((int(last_arr_sec) - int(first_dep_sec)) / 60))
+        if first_dep_sec is not None and last_arr_sec is not None
+        else total_ride_minutes + total_stay_minutes + total_transfer_wait
+    )
+    total_elapsed = sched_duration + pre_board_wait
+
+    bus_labels = [
+        str(s.get("route_short_name") or s.get("line_name") or "")
+        for s in all_segments
+        if (s.get("route_short_name") or s.get("line_name"))
+    ]
+    stitched_label = " + ".join(f"Bus {b}" for b in bus_labels) if bus_labels else "Multi-stop itinerary"
+    fare_obj = _price_multi_leg_itinerary(combined_leg_fares, is_recovery=False)
+    transfer_count = max(0, len(all_segments) - 1)
+    first_xfer = all_transfers[0] if all_transfers else None
+
+    stitched: dict[str, Any] = {
+        "id": f"multi-{'-'.join(str(r.get('id', i)) for i, r in enumerate(leg_routes))}",
+        "label": stitched_label,
+        "segments": all_segments,
+        "stops": combined_stops,
+        "stops_kn": combined_stops_kn,
+        "transfer_count": transfer_count,
+        "transfer_stop": first_xfer["from_stop_name"] if first_xfer else None,
+        "transfer_stop_kn": first_xfer.get("from_stop_kn") if first_xfer else None,
+        "transfer_stop_id": first_xfer["from_stop_id"] if first_xfer else None,
+        "transfer_details": first_xfer,
+        "transfers": all_transfers,
+        "stop_count": max(0, len(combined_stops) - 1),
+        "service_date": first_route.get("service_date"),
+        "departure_time": first_route.get("departure_time"),
+        "arrival_time": last_route.get("arrival_time"),
+        "departure_sec": first_dep_sec,
+        "arrival_sec": last_arr_sec,
+        "depart_after_time": first_route.get("depart_after_time"),
+        "pre_board_wait_minutes": pre_board_wait,
+        "ride_minutes": total_ride_minutes,
+        "transfer_wait_minutes": total_transfer_wait,
+        "total_stay_minutes": total_stay_minutes,
+        "scheduled_duration_minutes": sched_duration,
+        "total_elapsed_from_search_minutes": total_elapsed,
+        "walk_meters": round(total_walk_meters, 1),
+        "fare": fare_obj,
+        "is_multi_stop": True,
+        "via_stopovers": via_stopovers,
+        "last_bus_warning": last_bus_warning,
+    }
+    return stitched
+
+
+def plan_multi_journey(
+    conn: Any,
+    origin_query: Optional[str],
+    via_stops: list[dict[str, Any]],
+    destination_query: Optional[str],
+    origin_stop_id: Optional[str] = None,
+    destination_stop_id: Optional[str] = None,
+    service_date: Optional[str] = None,
+    departure_time: Optional[str] = None,
+) -> dict[str, Any]:
+    """Plan a sequential multi-stop BMTC journey with 1 to 3 intermediate via stops and stay durations."""
+    if not via_stops or len(via_stops) > 3:
+        raise PlannerError(
+            status_code=400,
+            code="INVALID_VIA_STOPS",
+            message="Please specify between 1 and 3 intermediate via stops.",
+        )
+
+    origin_stop: Optional[StopRecord] = None
+    origin_candidates: list[StopRecord] = []
+    origin_err: Optional[PlannerError] = None
+    dest_stop: Optional[StopRecord] = None
+    dest_candidates: list[StopRecord] = []
+    dest_err: Optional[PlannerError] = None
+
+    via_resolved: list[Optional[StopRecord]] = []
+    via_candidates_list: list[dict[str, Any]] = []
+    via_errs: list[tuple[int, PlannerError]] = []
+
+    try:
+        origin_stop, origin_candidates = resolve_stop_input(conn, origin_query, origin_stop_id, "starting point")
+    except PlannerError as exc:
+        origin_err = exc
+
+    for idx, via in enumerate(via_stops):
+        v_query = via.get("stop")
+        v_id = via.get("stop_id")
+        try:
+            v_stop, v_cands = resolve_stop_input(conn, v_query, v_id, f"via stop {idx + 1}")
+            via_resolved.append(v_stop)
+            if v_cands:
+                via_candidates_list.append(
+                    {
+                        "via_index": idx,
+                        "query": v_query,
+                        "candidates": v_cands,
+                    }
+                )
+        except PlannerError as exc:
+            via_resolved.append(None)
+            via_errs.append((idx, exc))
+
+    try:
+        dest_stop, dest_candidates = resolve_stop_input(conn, destination_query, destination_stop_id, "destination")
+    except PlannerError as exc:
+        dest_err = exc
+
+    if origin_err is not None:
+        if dest_stop is not None:
+            origin_err.extra["resolved_destination"] = dest_stop.to_dict()
+        origin_err.extra["resolved_via_stops"] = [v.to_dict() if v else None for v in via_resolved]
+        raise origin_err
+    if via_errs:
+        err_idx, err_obj = via_errs[0]
+        err_obj.extra["via_index"] = err_idx
+        if origin_stop is not None:
+            err_obj.extra["resolved_origin"] = origin_stop.to_dict()
+        if dest_stop is not None:
+            err_obj.extra["resolved_destination"] = dest_stop.to_dict()
+        err_obj.extra["resolved_via_stops"] = [v.to_dict() if v else None for v in via_resolved]
+        raise err_obj
+    if dest_err is not None:
+        if origin_stop is not None:
+            dest_err.extra["resolved_origin"] = origin_stop.to_dict()
+        dest_err.extra["resolved_via_stops"] = [v.to_dict() if v else None for v in via_resolved]
+        raise dest_err
+
+    if origin_candidates or dest_candidates or via_candidates_list:
+        ambig_services: Optional[set[str]] = None
+        ambig_iso: Optional[str] = None
+        ambig_dep_sec = 0
+        ambig_dep_str = "00:00"
+        try:
+            _, ambig_iso, ambig_services, ambig_dep_sec, ambig_dep_str = resolve_departure_context(
+                conn, service_date, departure_time
+            )
+        except PlannerError:
+            pass
+
+        first_via = via_resolved[0] if via_resolved else dest_stop
+        last_via = via_resolved[-1] if via_resolved else origin_stop
+        enriched_origin = _enrich_ambiguous_candidates(
+            conn, origin_candidates, first_via or dest_stop, ambig_services, ambig_iso, ambig_dep_sec, ambig_dep_str, is_origin=True
+        )
+        enriched_dest = _enrich_ambiguous_candidates(
+            conn, dest_candidates, last_via or origin_stop, ambig_services, ambig_iso, ambig_dep_sec, ambig_dep_str, is_origin=False
+        )
+        enriched_via_cands: list[dict[str, Any]] = []
+        for vc in via_candidates_list:
+            v_idx = int(vc["via_index"])
+            peer = via_resolved[v_idx + 1] if v_idx + 1 < len(via_resolved) else dest_stop
+            if peer is None:
+                peer = origin_stop if v_idx == 0 else via_resolved[v_idx - 1]
+            c_list = _enrich_ambiguous_candidates(
+                conn, vc["candidates"], peer, ambig_services, ambig_iso, ambig_dep_sec, ambig_dep_str, is_origin=True
+            )
+            enriched_via_cands.append(
+                {
+                    "via_index": v_idx,
+                    "query": vc["query"],
+                    "candidates": c_list,
+                }
+            )
+
+        raise PlannerError(
+            status_code=409,
+            code="AMBIGUOUS_STOP",
+            message="Multiple boarding stops match your selection. Please choose the exact stop.",
+            extra={
+                "origin_query": origin_query,
+                "destination_query": destination_query,
+                "resolved_origin": origin_stop.to_dict() if origin_stop else None,
+                "resolved_destination": dest_stop.to_dict() if dest_stop else None,
+                "resolved_via_stops": [v.to_dict() if v else None for v in via_resolved],
+                "origin_candidates": enriched_origin,
+                "destination_candidates": enriched_dest,
+                "via_candidates": enriched_via_cands,
+                "service_date": ambig_iso,
+                "departure_time": ambig_dep_str,
+            },
+        )
+
+    assert origin_stop is not None and dest_stop is not None
+    waypoints: list[StopRecord] = [origin_stop, *[v for v in via_resolved if v is not None], dest_stop]
+    for idx in range(len(waypoints) - 1):
+        if waypoints[idx].stop_id == waypoints[idx + 1].stop_id:
+            raise PlannerError(
+                status_code=400,
+                code="SAME_STOP",
+                message=f"Consecutive stops cannot be identical ({waypoints[idx].stop_name}).",
+            )
+
+    _, iso_date, active_services, depart_after_sec, depart_after_str = resolve_departure_context(
+        conn, service_date, departure_time
+    )
+
+    leg_plans: list[dict[str, Any]] = []
+    chosen_leg_routes: list[dict[str, Any]] = []
+    current_depart_sec = depart_after_sec
+    last_bus_warning: Optional[dict[str, Any]] = None
+
+    for leg_idx in range(len(waypoints) - 1):
+        wp_from = waypoints[leg_idx]
+        wp_to = waypoints[leg_idx + 1]
+        leg_dep_str = f"{current_depart_sec // 3600:02d}:{(current_depart_sec % 3600) // 60:02d}:{current_depart_sec % 60:02d}"
+        try:
+            leg_plan = plan_journey(
+                conn,
+                origin_query=wp_from.stop_name,
+                destination_query=wp_to.stop_name,
+                origin_stop_id=wp_from.stop_id,
+                destination_stop_id=wp_to.stop_id,
+                service_date=iso_date,
+                departure_time=leg_dep_str,
+                is_recovery=False,
+            )
+        except PlannerError as exc:
+            if exc.code == "NO_ROUTE_FOUND" and leg_idx > 0:
+                last_dep_sec = _find_latest_feasible_departure_sec(
+                    conn, wp_from.stop_id, wp_to.stop_id, active_services, iso_date
+                )
+                if last_dep_sec is not None and current_depart_sec > last_dep_sec:
+                    overshoot_sec = current_depart_sec - last_dep_sec
+                    safe_origin_sec = max(0, depart_after_sec - overshoot_sec)
+                    last_dep_hhmm = format_seconds_hhmm(last_dep_sec)
+                    req_dep_hhmm = format_seconds_hhmm(current_depart_sec)
+                    safe_leave_hhmm = format_seconds_hhmm(safe_origin_sec)
+                    warning = {
+                        "code": "PAST_LAST_BUS",
+                        "message": (
+                            f"Your stay pushes departure from {wp_from.stop_name} to {req_dep_hhmm}, "
+                            f"after the last scheduled BMTC service ({last_dep_hhmm}). "
+                            f"Leave {origin_stop.stop_name} by {safe_leave_hhmm} or shorten your stay."
+                        ),
+                        "affected_leg_index": leg_idx,
+                        "stop_name": wp_from.stop_name,
+                        "requested_departure_time": req_dep_hhmm,
+                        "last_departure_time": last_dep_hhmm,
+                        "latest_safe_leave_by": safe_leave_hhmm,
+                    }
+                    exc.message = warning["message"]
+                    exc.args = (warning["message"],)
+                    exc.extra["last_bus_warning"] = warning
+                    exc.extra["origin"] = origin_stop.stop_name
+                    exc.extra["destination"] = dest_stop.stop_name
+                    exc.extra["origin_stop"] = origin_stop.to_dict()
+                    exc.extra["destination_stop"] = dest_stop.to_dict()
+                    exc.extra["resolved_via_stops"] = [v.to_dict() for v in via_resolved if v is not None]
+            raise
+
+        leg_plans.append(leg_plan)
+        chosen = leg_plan["routes"][0]
+        chosen_leg_routes.append(chosen)
+
+        if leg_idx > 0 and last_bus_warning is None:
+            stay_prev = int(via_stops[leg_idx - 1].get("stay_minutes") or 0)
+            chosen_dep_sec = chosen.get("departure_sec")
+            chosen_arr_sec = chosen.get("arrival_sec")
+            xfer_wait_min = int(chosen.get("transfer_wait_minutes") or 0)
+            if chosen_dep_sec is not None and stay_prev > 0:
+                last_dep_sec = _find_latest_feasible_departure_sec(
+                    conn, wp_from.stop_id, wp_to.stop_id, active_services, iso_date
+                )
+                is_late_last_bus = (
+                    last_dep_sec is not None
+                    and int(chosen_dep_sec) >= 21 * 3600
+                    and int(chosen_dep_sec) >= last_dep_sec - 300
+                )
+                is_late_night_missed_conn = (
+                    (chosen_arr_sec is not None and int(chosen_arr_sec) >= 23 * 3600)
+                    or (xfer_wait_min >= 90 and int(chosen_dep_sec) >= 20 * 3600)
+                )
+                if is_late_last_bus or is_late_night_missed_conn:
+                    ref_last_sec = last_dep_sec if last_dep_sec is not None else int(chosen_dep_sec)
+                    headroom_sec = max(0, ref_last_sec - current_depart_sec)
+                    safe_origin_sec = max(0, depart_after_sec + headroom_sec - 600)
+                    last_dep_hhmm = format_seconds_hhmm(ref_last_sec)
+                    req_dep_hhmm = format_seconds_hhmm(current_depart_sec)
+                    safe_leave_hhmm = format_seconds_hhmm(safe_origin_sec)
+                    last_bus_warning = {
+                        "code": "LAST_BUS_OF_DAY",
+                        "message": (
+                            f"Heads up: after staying at {wp_from.stop_name}, leg {leg_idx + 1} catches a late-night "
+                            f"or final scheduled service ({format_seconds_hhmm(int(chosen_dep_sec))}). "
+                            f"Latest safe leave-by from {origin_stop.stop_name} is {safe_leave_hhmm}."
+                        ),
+                        "affected_leg_index": leg_idx,
+                        "stop_name": wp_from.stop_name,
+                        "requested_departure_time": req_dep_hhmm,
+                        "last_departure_time": last_dep_hhmm,
+                        "latest_safe_leave_by": safe_leave_hhmm,
+                    }
+
+        if leg_idx < len(via_stops):
+            stay_min = int(via_stops[leg_idx].get("stay_minutes") or 0)
+            arr_sec = int(chosen.get("arrival_sec") or current_depart_sec)
+            current_depart_sec = arr_sec + stay_min * 60
+
+    via_clean_resolved = [v for v in via_resolved if v is not None]
+    primary_stitched = _stitch_multi_stop_itinerary(
+        chosen_leg_routes,
+        via_clean_resolved,
+        via_stops,
+        depart_after_sec=depart_after_sec,
+        last_bus_warning=last_bus_warning,
+    )
+    routes_out: list[dict[str, Any]] = [primary_stitched]
+
+    # Provide up to 2 alternative stitched options if the first or last leg has distinct route choices.
+    if len(leg_plans[0]["routes"]) > 1:
+        alt_legs = [leg_plans[0]["routes"][1], *chosen_leg_routes[1:]]
+        alt_arr_0 = int(alt_legs[0].get("arrival_sec") or depart_after_sec)
+        first_leg_arr = int(chosen_leg_routes[0].get("arrival_sec") or depart_after_sec)
+        if alt_arr_0 <= first_leg_arr + int(via_stops[0].get("stay_minutes") or 0) * 60:
+            routes_out.append(
+                _stitch_multi_stop_itinerary(
+                    alt_legs,
+                    via_clean_resolved,
+                    via_stops,
+                    depart_after_sec=depart_after_sec,
+                    last_bus_warning=last_bus_warning,
+                )
+            )
+    if len(leg_plans[-1]["routes"]) > 1 and len(routes_out) < 3:
+        alt_legs = [*chosen_leg_routes[:-1], leg_plans[-1]["routes"][1]]
+        routes_out.append(
+            _stitch_multi_stop_itinerary(
+                alt_legs,
+                via_clean_resolved,
+                via_stops,
+                depart_after_sec=depart_after_sec,
+                last_bus_warning=last_bus_warning,
+            )
+        )
+
+    return {
+        "origin": origin_stop.stop_name,
+        "destination": dest_stop.stop_name,
+        "origin_stop": origin_stop.to_dict(),
+        "destination_stop": dest_stop.to_dict(),
+        "via_stops": primary_stitched["via_stopovers"],
+        "service_date": iso_date,
+        "departure_time": depart_after_str,
+        "routes": routes_out[:3],
+        "last_bus_warning": last_bus_warning,
+        "mode": "gtfs",
+        "schedule_note": (
+            f"Multi-stop BMTC schedule for {iso_date}, departing at or after {depart_after_str} "
+            f"(includes {primary_stitched['total_stay_minutes']}m planned stay). Live vehicle arrivals are not included."
+        ),
+        "notice": (
+            f"Scheduled multi-stop BMTC service for {iso_date} (>= {depart_after_str}) from community-maintained GTFS data (ODbL). "
+            "Verify route signage before boarding; SafarSaathi is not affiliated with BMTC."
+        ),
+    }

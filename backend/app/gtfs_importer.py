@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import hashlib
 import io
 import os
@@ -32,7 +33,7 @@ from app.gtfs_common import (
     parse_price_paise,
 )
 
-BATCH_SIZE = 25_000
+BATCH_SIZE = 5_000
 
 
 class GTFSImportError(RuntimeError):
@@ -103,6 +104,24 @@ def _iter_csv_rows(zf: zipfile.ZipFile, filename: str) -> Iterable[dict[str, str
         reader = csv.DictReader(wrapper)
         for row in reader:
             yield {str(k).strip(): (v.strip() if isinstance(v, str) else "") for k, v in row.items() if k is not None}
+
+
+def _iter_csv_columns(zf: zipfile.ZipFile, filename: str, columns: tuple[str, ...]) -> Iterable[tuple[str, ...]]:
+    """Stream selected stripped CSV columns as tuples without allocating per-row dicts."""
+    with zf.open(filename) as raw:
+        wrapper = io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
+        reader = csv.reader(wrapper)
+        try:
+            header = next(reader)
+        except StopIteration:
+            return
+        col_idx = {col.strip(): idx for idx, col in enumerate(header) if col}
+        indices = tuple(col_idx.get(col, -1) for col in columns)
+        for row in reader:
+            if not row:
+                continue
+            n = len(row)
+            yield tuple(row[i].strip() if 0 <= i < n else "" for i in indices)
 
 
 def _to_int(value: Optional[str], default: int = 0) -> int:
@@ -340,7 +359,7 @@ def _build_patterns_and_stop_stats(conn: sqlite3.Connection) -> tuple[int, int]:
     for row in conn.execute("SELECT route_id, COALESCE(NULLIF(route_short_name, ''), NULLIF(route_long_name, ''), route_id) FROM routes"):
         route_short_names[row[0]] = row[1]
 
-    pattern_ids: dict[tuple[str, str, str, tuple[tuple[str, int, int], ...]], int] = {}
+    pattern_ids: dict[bytes, int] = {}
     pattern_rows: list[tuple[int, str, str, str]] = []
     pattern_stop_rows: list[tuple[int, int, str, int, int]] = []
     trip_pattern_updates: list[tuple[int, str]] = []
@@ -351,17 +370,37 @@ def _build_patterns_and_stop_stats(conn: sqlite3.Connection) -> tuple[int, int]:
 
     current_trip: Optional[str] = None
     current_seq: list[tuple[int, str, int, int]] = []
+    pattern_count = 0
+
+    def flush_batches(force: bool = False) -> None:
+        if pattern_rows and (force or len(pattern_rows) >= BATCH_SIZE):
+            conn.executemany(
+                "INSERT INTO patterns(pattern_id, route_id, direction_id, trip_headsign) VALUES (?, ?, ?, ?)",
+                pattern_rows,
+            )
+            pattern_rows.clear()
+        if pattern_stop_rows and (force or len(pattern_stop_rows) >= BATCH_SIZE):
+            conn.executemany(
+                "INSERT INTO pattern_stops(pattern_id, stop_sequence, stop_id, pickup_type, drop_off_type) VALUES (?, ?, ?, ?, ?)",
+                pattern_stop_rows,
+            )
+            pattern_stop_rows.clear()
+        if trip_pattern_updates and (force or len(trip_pattern_updates) >= BATCH_SIZE):
+            conn.executemany("UPDATE trips SET pattern_id = ? WHERE trip_id = ?", trip_pattern_updates)
+            trip_pattern_updates.clear()
 
     def flush_trip(tid: str, seq_rows: list[tuple[int, str, int, int]]) -> None:
+        nonlocal pattern_count
         meta = trip_meta.get(tid)
         if not meta or not seq_rows:
             return
         route_id, direction_id, headsign = meta
         route_label = route_short_names.get(route_id, route_id)
         seen_in_trip: set[str] = set()
-        sig_stops: list[tuple[str, int, int]] = []
+        hasher = hashlib.sha256()
+        hasher.update(f"{route_id}\x1f{direction_id}\x1f{headsign}\x1d".encode("utf-8"))
         for _, sid, ptype, dtype in seq_rows:
-            sig_stops.append((sid, ptype, dtype))
+            hasher.update(f"{sid}\x1f{ptype}\x1f{dtype}\x1e".encode("utf-8"))
             if sid not in seen_in_trip:
                 seen_in_trip.add(sid)
                 stop_trip_counts[sid] += 1
@@ -370,15 +409,17 @@ def _build_patterns_and_stop_stats(conn: sqlite3.Connection) -> tuple[int, int]:
                 if headsign and len(stop_headsigns[sid]) < 10:
                     stop_headsigns[sid].add(headsign)
 
-        sig = (route_id, direction_id, headsign, tuple(sig_stops))
+        sig = hasher.digest()
         pid = pattern_ids.get(sig)
         if pid is None:
-            pid = len(pattern_ids) + 1
+            pattern_count += 1
+            pid = pattern_count
             pattern_ids[sig] = pid
             pattern_rows.append((pid, route_id, direction_id, headsign))
             for seq_num, sid, ptype, dtype in seq_rows:
                 pattern_stop_rows.append((pid, seq_num, sid, ptype, dtype))
         trip_pattern_updates.append((pid, tid))
+        flush_batches(force=False)
 
     cursor = conn.execute(
         "SELECT trip_id, stop_sequence, stop_id, pickup_type, drop_off_type FROM stop_times ORDER BY trip_id, stop_sequence"
@@ -392,13 +433,12 @@ def _build_patterns_and_stop_stats(conn: sqlite3.Connection) -> tuple[int, int]:
         current_seq.append((row[1], row[2], row[3], row[4]))
     if current_trip is not None and current_seq:
         flush_trip(current_trip, current_seq)
+    flush_batches(force=True)
 
-    conn.executemany("INSERT INTO patterns(pattern_id, route_id, direction_id, trip_headsign) VALUES (?, ?, ?, ?)", pattern_rows)
-    conn.executemany(
-        "INSERT INTO pattern_stops(pattern_id, stop_sequence, stop_id, pickup_type, drop_off_type) VALUES (?, ?, ?, ?, ?)",
-        pattern_stop_rows,
-    )
-    conn.executemany("UPDATE trips SET pattern_id = ? WHERE trip_id = ?", trip_pattern_updates)
+    trip_meta.clear()
+    route_short_names.clear()
+    pattern_ids.clear()
+    gc.collect()
 
     # Compute accurate total route counts per stop using pattern_stops -> patterns.
     route_counts_by_stop: dict[str, int] = {}
@@ -422,7 +462,15 @@ def _build_patterns_and_stop_stats(conn: sqlite3.Connection) -> tuple[int, int]:
         "UPDATE stops SET trip_count = ?, route_count = ?, sample_routes = ?, sample_headsigns = ? WHERE stop_id = ?",
         stop_updates,
     )
-    return len(pattern_rows), len(stop_updates)
+    boardable_count = len(stop_updates)
+    stop_updates.clear()
+    stop_trip_counts.clear()
+    stop_routes.clear()
+    stop_headsigns.clear()
+    route_counts_by_stop.clear()
+    conn.execute("PRAGMA shrink_memory")
+    gc.collect()
+    return pattern_count, boardable_count
 
 
 def import_gtfs_zip(
@@ -460,7 +508,10 @@ def import_gtfs_zip(
             conn = sqlite3.connect(str(tmp_db_path))
             conn.execute("PRAGMA journal_mode = OFF")
             conn.execute("PRAGMA synchronous = OFF")
-            conn.execute("PRAGMA temp_store = MEMORY")
+            # Keep SQLite temp sort buffers on disk with a small page cache so cloud hosts (512 MB RAM) never OOM.
+            conn.execute("PRAGMA temp_store = FILE")
+            conn.execute("PRAGMA cache_size = -8000")
+            conn.execute("PRAGMA mmap_size = 0")
             _create_schema(conn)
 
             # 1. Agency
@@ -699,18 +750,12 @@ def import_gtfs_zip(
             # 9. Trips (stream in batches)
             trip_count = 0
             trip_batch = []
-            for r in _iter_csv_rows(zf, "trips.txt"):
-                trip_batch.append(
-                    (
-                        str(r["trip_id"]),
-                        str(r["route_id"]),
-                        str(r["service_id"]),
-                        r.get("trip_headsign", ""),
-                        r.get("trip_short_name", ""),
-                        r.get("direction_id", ""),
-                        r.get("shape_id", ""),
-                    )
-                )
+            for row_vals in _iter_csv_columns(
+                zf,
+                "trips.txt",
+                ("trip_id", "route_id", "service_id", "trip_headsign", "trip_short_name", "direction_id", "shape_id"),
+            ):
+                trip_batch.append(row_vals)
                 trip_count += 1
                 if len(trip_batch) >= BATCH_SIZE:
                     conn.executemany(
@@ -729,33 +774,36 @@ def import_gtfs_zip(
                     """,
                     trip_batch,
                 )
+                trip_batch.clear()
             if trip_count == 0:
                 raise GTFSImportError("trips.txt has no records.")
 
             # 10. Stop times (stream in batches, then index by (trip_id, stop_sequence))
             stop_time_count = 0
             st_batch = []
-            for r in _iter_csv_rows(zf, "stop_times.txt"):
-                arr_raw = r.get("arrival_time", "")
-                dep_raw = r.get("departure_time", "")
+            for trip_id, stop_seq_s, stop_id, arr_raw, dep_raw, ptype_s, dtype_s, dist_s in _iter_csv_columns(
+                zf,
+                "stop_times.txt",
+                ("trip_id", "stop_sequence", "stop_id", "arrival_time", "departure_time", "pickup_type", "drop_off_type", "shape_dist_traveled"),
+            ):
                 arr_sec = parse_gtfs_time_seconds(arr_raw)
-                dep_sec = parse_gtfs_time_seconds(dep_raw)
+                dep_sec = arr_sec if dep_raw == arr_raw else parse_gtfs_time_seconds(dep_raw)
                 if arr_sec is None:
                     arr_sec = dep_sec
                 if dep_sec is None:
                     dep_sec = arr_sec
                 st_batch.append(
                     (
-                        str(r["trip_id"]),
-                        int(r["stop_sequence"]),
-                        str(r["stop_id"]),
+                        trip_id,
+                        int(stop_seq_s),
+                        stop_id,
                         arr_sec,
                         dep_sec,
                         arr_raw or dep_raw,
                         dep_raw or arr_raw,
-                        _to_int(r.get("pickup_type"), 0),
-                        _to_int(r.get("drop_off_type"), 0),
-                        _to_optional_float(r.get("shape_dist_traveled")),
+                        _to_int(ptype_s, 0),
+                        _to_int(dtype_s, 0),
+                        _to_optional_float(dist_s),
                     )
                 )
                 stop_time_count += 1
@@ -780,6 +828,7 @@ def import_gtfs_zip(
                     """,
                     st_batch,
                 )
+                st_batch.clear()
             if stop_time_count == 0:
                 raise GTFSImportError("stop_times.txt has no records.")
 
@@ -788,14 +837,17 @@ def import_gtfs_zip(
             distinct_shapes: set[str] = set()
             if "shapes.txt" in names:
                 sh_batch = []
-                for r in _iter_csv_rows(zf, "shapes.txt"):
-                    sh_id = str(r.get("shape_id", "")).strip()
-                    lat = _to_optional_float(r.get("shape_pt_lat"))
-                    lon = _to_optional_float(r.get("shape_pt_lon"))
+                for sh_id, seq_s, lat_s, lon_s, dist_s in _iter_csv_columns(
+                    zf,
+                    "shapes.txt",
+                    ("shape_id", "shape_pt_sequence", "shape_pt_lat", "shape_pt_lon", "shape_dist_traveled"),
+                ):
+                    lat = _to_optional_float(lat_s)
+                    lon = _to_optional_float(lon_s)
                     if not sh_id or lat is None or lon is None:
                         continue
-                    sh_seq = _to_int(r.get("shape_pt_sequence"), 0)
-                    sh_dist = _to_optional_float(r.get("shape_dist_traveled"))
+                    sh_seq = _to_int(seq_s, 0)
+                    sh_dist = _to_optional_float(dist_s)
                     sh_batch.append((sh_id, sh_seq, lat, lon, sh_dist))
                     distinct_shapes.add(sh_id)
                     shape_point_count += 1
@@ -816,7 +868,9 @@ def import_gtfs_zip(
                         """,
                         sh_batch,
                     )
+                    sh_batch.clear()
             shape_count = len(distinct_shapes)
+            distinct_shapes.clear()
 
             # 11. Optional fare_attributes.txt and fare_rules.txt (stream in batches)
             fare_attribute_count = 0
@@ -855,16 +909,12 @@ def import_gtfs_zip(
             fare_rule_count = 0
             if "fare_rules.txt" in names:
                 fr_batch = []
-                for r in _iter_csv_rows(zf, "fare_rules.txt"):
-                    fr_batch.append(
-                        (
-                            str(r["fare_id"]),
-                            str(r.get("route_id", "")),
-                            str(r.get("origin_id", "")),
-                            str(r.get("destination_id", "")),
-                            str(r.get("contains_id", "")),
-                        )
-                    )
+                for row_vals in _iter_csv_columns(
+                    zf,
+                    "fare_rules.txt",
+                    ("fare_id", "route_id", "origin_id", "destination_id", "contains_id"),
+                ):
+                    fr_batch.append(row_vals)
                     fare_rule_count += 1
                     if len(fr_batch) >= BATCH_SIZE:
                         conn.executemany(
@@ -883,14 +933,19 @@ def import_gtfs_zip(
                         """,
                         fr_batch,
                     )
+                    fr_batch.clear()
 
             if post_load_hook is not None:
                 post_load_hook(conn)
 
             # Build stop_times trip-order index first so pattern extraction streams in O(1) memory.
+            gc.collect()
+            conn.execute("PRAGMA shrink_memory")
             conn.execute("CREATE INDEX idx_stop_times_trip_seq ON stop_times(trip_id, stop_sequence)")
             pattern_count, boardable_stop_count = _build_patterns_and_stop_stats(conn)
             _create_indexes(conn)
+            conn.execute("PRAGMA shrink_memory")
+            gc.collect()
 
             service_start = feed_start or (min(service_dates_seen) if service_dates_seen else "")
             service_end = feed_end or (max(service_dates_seen) if service_dates_seen else "")

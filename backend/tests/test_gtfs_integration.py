@@ -2317,6 +2317,113 @@ F25,R_M3,,,
                 self.assertEqual(st_upd_exp, 410)
                 self.assertTrue(upd_exp_res["expired"])
 
+    def test_bootstrap_importing_health_notice_and_indic_asr_variants(self) -> None:
+        # 1. During background bootstrap, /api/health updates data_notice so UI modals don't show stale missing-DB text.
+        app_imp = create_app(self.root / "missing_while_importing.sqlite")
+        app_imp.state.gtfs_bootstrap = {"state": "importing", "stage": "importing", "error": None}
+        st_imp, health_imp = call_api(app_imp, "GET", "/api/health")
+        self.assertEqual(st_imp, 200)
+        self.assertEqual(health_imp["status"], "importing")
+        self.assertFalse(health_imp["gtfs_ready"])
+        self.assertIn("Importing BMTC GTFS", health_imp["message"])
+        self.assertEqual(health_imp["data_notice"], health_imp["message"])
+
+        app_err = create_app(self.root / "missing_with_err.sqlite")
+        app_err.state.gtfs_bootstrap = {"state": "error", "stage": None, "error": "network timeout"}
+        st_err, health_err = call_api(app_err, "GET", "/api/health")
+        self.assertEqual(st_err, 200)
+        self.assertEqual(health_err["status"], "setup_required")
+        self.assertIn("network timeout", health_err["data_notice"])
+
+        # 2. Kannada/Hindi ASR variants + fuzzy fallback after SQL LIKE mid-word rejection.
+        files = {
+            "agency.txt": """
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+BMTC,BMTC,https://mybmtc.karnataka.gov.in/english,Asia/Kolkata,en
+""",
+            "stops.txt": """
+stop_id,stop_code,stop_name,stop_lat,stop_lon,zone_id
+IND1,1001,Indiranagara,12.978,77.640,Z1
+RVN1,1002,Ravindra Nagara,13.030,77.520,Z2
+BSK1,1003,Banashankari Bus Station,12.925,77.546,Z3
+SHN1,1004,Shanthinagara Bus Stand,12.955,77.590,Z4
+SHV1,1005,Shivajinagara Bus Station,12.985,77.600,Z5
+HSR1,1006,Depot-25 HSR Layout,12.912,77.644,Z6
+HBR1,1007,HBR Layout,13.025,77.628,Z7
+KNT_FAKE,1008,Chikkakantapuranahalli,12.990,77.500,Z8
+KNT_REAL,1009,Kanthapura,12.992,77.502,Z8
+""",
+            "translations.txt": """
+table_name,field_name,record_id,language,translation
+stops,stop_name,IND1,kn,ಇಂದಿರಾನಗರ
+stops,stop_name,BSK1,kn,ಬನಶಂಕರಿ ಬಸ್ ನಿಲ್ದಾಣ
+stops,stop_name,SHN1,kn,ಶಾಂತಿನಗರ ಬಸ್ ನಿಲ್ದಾಣ
+stops,stop_name,SHV1,kn,ಶಿವಾಜಿನಗರ ಬಸ್ ನಿಲ್ದಾಣ
+""",
+            "routes.txt": """
+route_id,agency_id,route_short_name,route_long_name,route_desc,route_type
+R201,BMTC,201-R,Indiranagara to Banashankari,Ordinary,3
+R100,BMTC,100,Shivajinagara Loop,Ordinary,3
+""",
+            "calendar.txt": """
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+WK,1,1,1,1,1,1,1,20261101,20261231
+""",
+            "trips.txt": """
+route_id,service_id,trip_id,trip_headsign,direction_id
+R201,WK,T_IND_BSK,Banashankari Bus Station,0
+R100,WK,T_SHV_1,HBR Layout,0
+R100,WK,T_SHV_2,HBR Layout,0
+R100,WK,T_KNT_1,Chikkakantapuranahalli,0
+""",
+            "stop_times.txt": """
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+T_IND_BSK,09:00:00,09:00:00,IND1,1,0,0
+T_IND_BSK,09:20:00,09:20:00,SHN1,2,0,0
+T_IND_BSK,09:35:00,09:35:00,HSR1,3,0,0
+T_IND_BSK,09:50:00,09:50:00,BSK1,4,0,0
+T_SHV_1,10:00:00,10:00:00,SHV1,1,0,0
+T_SHV_1,10:25:00,10:25:00,HBR1,2,0,0
+T_SHV_2,11:00:00,11:00:00,SHV1,1,0,0
+T_SHV_2,11:25:00,11:25:00,HBR1,2,0,0
+T_KNT_1,12:00:00,12:00:00,RVN1,1,0,0
+T_KNT_1,12:10:00,12:10:00,KNT_FAKE,2,0,0
+T_KNT_1,12:20:00,12:20:00,KNT_REAL,3,0,0
+""",
+        }
+        _write_gtfs_zip(self.zip_path, files)
+        import_gtfs_zip(self.zip_path, self.db_path)
+        app = create_app(self.db_path)
+
+        for q in ("ಇಂದ್ರನಗರ್", "ಇಂದ್ರನಗರ", "ಇಂದ್ರ ನಗರ್", "इंद्रनगर", "indranagar"):
+            st, res = call_api(app, "GET", "/api/stops/search", query={"q": q, "limit": 5})
+            self.assertEqual(st, 200, q)
+            self.assertGreaterEqual(len(res["stops"]), 1, f"No stops for {q}")
+            self.assertEqual(res["stops"][0]["stop_id"], "IND1", f"Wrong top hit for {q}: {res['stops']}")
+
+        st_plan, plan_res = call_api(
+            app,
+            "POST",
+            "/api/plan",
+            json_body={"origin": "ಇಂದ್ರನಗರ್", "destination": "ಬನಶಂಕರಿ", "service_date": "2026-12-13", "departure_time": "08:30"},
+        )
+        self.assertEqual(st_plan, 200)
+        self.assertEqual(plan_res["origin"], "Indiranagara")
+        self.assertEqual(plan_res["destination"], "Banashankari Bus Station")
+
+        st_shn, shn_res = call_api(app, "GET", "/api/stops/search", query={"q": "ಶಾಂತಿನಗರ್", "limit": 3})
+        self.assertEqual(st_shn, 200)
+        self.assertEqual(shn_res["stops"][0]["stop_id"], "SHN1")
+
+        for hsr_q in ("ಹೆಚ್ ಎಸ್ ಆರ್ ಲೇಔಟ್", "ಎಚ್ ಎಸ್ ಆರ್ ಲೇಔಟ್"):
+            st_hsr, hsr_res = call_api(app, "GET", "/api/stops/search", query={"q": hsr_q, "limit": 3})
+            self.assertEqual(st_hsr, 200, hsr_q)
+            self.assertEqual(hsr_res["stops"][0]["stop_id"], "HSR1", hsr_q)
+
+        st_knt, knt_res = call_api(app, "GET", "/api/stops/search", query={"q": "Kantapur", "limit": 5})
+        self.assertEqual(st_knt, 200)
+        self.assertEqual([s["stop_id"] for s in knt_res["stops"]], ["KNT_REAL"])
+
 
 if __name__ == "__main__":
     unittest.main()

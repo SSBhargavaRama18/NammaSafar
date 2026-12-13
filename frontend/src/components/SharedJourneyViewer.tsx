@@ -16,7 +16,6 @@ function formatCountdown(seconds: number): string {
   const mins = Math.floor((seconds % 3600) / 60);
   const secs = seconds % 60;
   if (hrs > 0) return `${hrs}h ${mins}m`;
-  if (mins >= 2) return `${mins}m ${secs}s`;
   return `${mins}m ${secs}s`;
 }
 
@@ -36,21 +35,27 @@ export function SharedJourneyViewer({ token, onPlanNewTrip }: SharedJourneyViewe
   useEffect(() => {
     let active = true;
     let pollTimer: number | null = null;
+    let inFlightController: AbortController | null = null;
 
     const load = async () => {
+      inFlightController?.abort();
       const controller = new AbortController();
+      inFlightController = controller;
+      let shouldContinue = true;
       try {
         const res = await fetchSharedJourneyApi(token, controller.signal);
         if (!active) return;
         setLoading(false);
         if (res === null) {
           setNotFound(true);
+          shouldContinue = false;
           return;
         }
         setState(res);
         setErrorMsg('');
         if (res.expired) {
           setRemainingSec(0);
+          shouldContinue = false;
           return;
         }
         if (res.expires_at_utc) {
@@ -59,12 +64,12 @@ export function SharedJourneyViewer({ token, onPlanNewTrip }: SharedJourneyViewe
         } else {
           setRemainingSec(res.remaining_seconds ?? 0);
         }
-      } catch {
-        if (!active) return;
+      } catch (err) {
+        if (!active || (err as { name?: string })?.name === 'AbortError') return;
         setLoading(false);
         setErrorMsg('Checking live connection…');
       } finally {
-        if (active) {
+        if (active && shouldContinue) {
           pollTimer = window.setTimeout(() => void load(), 5000);
         }
       }
@@ -73,15 +78,19 @@ export function SharedJourneyViewer({ token, onPlanNewTrip }: SharedJourneyViewe
     void load();
     return () => {
       active = false;
+      inFlightController?.abort();
       if (pollTimer !== null) window.clearTimeout(pollTimer);
     };
   }, [token]);
 
+  const isShareExpired = Boolean(state?.expired);
+  const shareExpiresAtUtc = state?.expires_at_utc;
+
   useEffect(() => {
-    if (!state || state.expired) return;
+    if (!state || isShareExpired) return;
     const timer = window.setInterval(() => {
-      if (state.expires_at_utc) {
-        const secs = Math.max(0, Math.floor((Date.parse(state.expires_at_utc) - Date.now()) / 1000));
+      if (shareExpiresAtUtc) {
+        const secs = Math.max(0, Math.floor((Date.parse(shareExpiresAtUtc) - Date.now()) / 1000));
         setRemainingSec(secs);
         if (secs <= 0) {
           setState((prev) => (prev ? { ...prev, expired: true } : prev));
@@ -91,7 +100,7 @@ export function SharedJourneyViewer({ token, onPlanNewTrip }: SharedJourneyViewe
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [state]);
+  }, [Boolean(state), isShareExpired, shareExpiresAtUtc]);
 
   const routeCoordinates = useMemo(() => {
     const legs = state?.geometry?.legs || [];
@@ -119,9 +128,11 @@ export function SharedJourneyViewer({ token, onPlanNewTrip }: SharedJourneyViewe
     return lines;
   }, [state]);
 
+  const hasActiveViewerMap = Boolean(!loading && !notFound && state && !state.expired);
+
   useEffect(() => {
     const el = mapHostRef.current;
-    if (!el || !state || state.expired || mapRef.current) return;
+    if (!el || !hasActiveViewerMap || mapRef.current) return;
 
     const map = L.map(el, {
       zoomControl: true,
@@ -144,7 +155,7 @@ export function SharedJourneyViewer({ token, onPlanNewTrip }: SharedJourneyViewe
       liveMarkerRef.current = null;
       hasFitBoundsRef.current = false;
     };
-  }, [state]);
+  }, [hasActiveViewerMap]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -301,7 +312,7 @@ export function SharedJourneyViewer({ token, onPlanNewTrip }: SharedJourneyViewe
               ))}
               {state.via_stops && state.via_stops.length > 0 && (
                 <span className="font-mono-code" style={{ fontSize: 11, color: '#4A5056' }}>
-                  Via {state.via_stops.map((v) => v.stop_name).join(', ')}
+                  Via {state.via_stops.map((v) => v.stop_name || (v as { stop?: string }).stop || '').filter(Boolean).join(', ')}
                 </span>
               )}
             </div>

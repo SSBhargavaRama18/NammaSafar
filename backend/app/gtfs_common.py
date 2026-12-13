@@ -49,8 +49,29 @@ STOP_ALIASES: dict[str, str] = {
     "के आर मार्केट": "KR Market",
     "ಕೆ ಆರ್ ಮಾರ್ಕೆಟ್": "KR Market",
     "indiranagar": "Indiranagara",
+    "indira nagar": "Indiranagara",
+    "indira nagara": "Indiranagara",
+    "indranagar": "Indiranagara",
+    "indranagara": "Indiranagara",
+    "indra nagar": "Indiranagara",
+    "indra nagara": "Indiranagara",
     "इंदिरानगर": "Indiranagara",
+    "इंदिरा नगर": "Indiranagara",
+    "इंद्रनगर": "Indiranagara",
+    "इन्द्रनगर": "Indiranagara",
     "ಇಂದಿರಾನಗರ": "Indiranagara",
+    "ಇಂದಿರಾನಗರ್": "Indiranagara",
+    "ಇಂದಿರನಗರ್": "Indiranagara",
+    "ಇಂದಿರಾ ನಗರ": "Indiranagara",
+    "ಇಂದ್ರನಗರ್": "Indiranagara",
+    "ಇಂದ್ರನಗರ": "Indiranagara",
+    "ಇಂದ್ರ ನಗರ್": "Indiranagara",
+    "ಇಂದ್ರ ನಗರ": "Indiranagara",
+    "ಮೆಜಿಸ್ಟಿಕ್": "Kempegowda Bus Station(Majestic/KBS)",
+    "ulsur": "Halasuru",
+    "ಉಲ್ಸೂರ್": "Halasuru",
+    "yashwant pur": "Yeshwanthapura Bus Station",
+    "ಯಶ್ವಂತ್ ಪುರ್": "Yeshwanthapura Bus Station",
     "whitefield": "White field Bus Stand",
     "white field": "White field Bus Stand",
     "व्हाइटफील्ड": "White field Bus Stand",
@@ -155,6 +176,7 @@ _WORD_EQUIVALENTS: dict[str, str] = {
     "bellandur": "bellanduru",
     "madiwala": "madivala",
     "ulsoor": "halasuru",
+    "ulsur": "halasuru",
     "manyata": "manyatha",
     "kengeri": "kengeri",
     "kengery": "kengeri",
@@ -177,6 +199,11 @@ _WORD_EQUIVALENTS: dict[str, str] = {
     "malleswaram": "malleshwaram",
     "maleshwaram": "malleshwaram",
     "yelhanka": "yelahanka",
+    "mejistik": "majestic",
+    "mejestik": "majestic",
+    "yashavantapur": "yeshwanthapura",
+    "yashavantapura": "yeshwanthapura",
+    "yashwantpur": "yeshwanthapura",
 }
 
 
@@ -284,6 +311,24 @@ _INDIC_LOANWORDS: dict[str, str] = {
     "ಬಿಟಿಎಂ": "btm",
     "ಎಚ್‌ಎಸ್‌ಆರ್": "hsr",
     "ಎಚ್ಎಸ್ಆರ್": "hsr",
+    "ಹೆಚ್‌ಎಸ್‌ಆರ್": "hsr",
+    "ಹೆಚ್ಎಸ್ಆರ್": "hsr",
+    "ಹೆಚ್": "h",
+    "ಎಚ್": "h",
+    "ಎಸ್": "s",
+    "ಬಿ": "b",
+    "ಟಿ": "t",
+    "ಎಂ": "m",
+    "ಜೆ": "j",
+    "ಪಿ": "p",
+    "ಜಿ": "g",
+    "ಕೆ": "k",
+    "ಡಿ": "d",
+    "ಸಿ": "c",
+    "ಎಲ್": "l",
+    "ಎನ್": "n",
+    "ವಿ": "v",
+    "ಆರ್ಟಿ": "rt",
     "ಎಂಜಿ": "mg",
     "ಕೆಆರ್": "kr",
     "ಕೆಬಿಎಸ್": "kbs",
@@ -481,6 +526,9 @@ def expand_query_variants(raw_query: str) -> list[str]:
                 i += 1
         collapsed = " ".join(merged)
         if collapsed != phrase:
+            collapsed_alias = STOP_ALIASES.get(collapsed)
+            if collapsed_alias:
+                add(collapsed_alias)
             add(collapsed)
             if collapsed.endswith("nagar") or " nagar " in f" {collapsed} ":
                 add(collapsed.replace("nagar", "nagara"))
@@ -503,6 +551,32 @@ def expand_query_variants(raw_query: str) -> list[str]:
             add("rajeshwarinagara")
             add("rr nagara")
             add("rr nagar")
+
+    def add_word_and_suffix_variants(phrase: str) -> None:
+        tokens = phrase.split()
+        replaced_tokens = [_WORD_EQUIVALENTS.get(tok, tok) for tok in tokens]
+        if replaced_tokens != tokens:
+            joined = " ".join(replaced_tokens)
+            alias2 = STOP_ALIASES.get(joined)
+            if alias2:
+                add(alias2)
+            add(joined)
+            add_initial_variants(joined)
+
+        # Also handle common suffix rules (e.g. "*nagar" -> "*nagara", "*pur" -> "*pura").
+        suffix_tokens: list[str] = []
+        for tok in replaced_tokens:
+            if tok.endswith("nagar") or tok.endswith("pur"):
+                suffix_tokens.append(tok + "a")
+            else:
+                suffix_tokens.append(tok)
+        if suffix_tokens != replaced_tokens:
+            joined_sfx = " ".join(suffix_tokens)
+            alias3 = STOP_ALIASES.get(joined_sfx)
+            if alias3:
+                add(alias3)
+            add(joined_sfx)
+            add_initial_variants(joined_sfx)
 
     alias = STOP_ALIASES.get(norm)
     if alias:
@@ -527,40 +601,10 @@ def expand_query_variants(raw_query: str) -> list[str]:
                     add(latin_alias)
                 add(latin)
                 add_initial_variants(latin)
-                # Try word-level spelling variants on transliterated text too (e.g. "jayanagar" -> "jayanagara").
-                lat_tokens = latin.split()
-                for tok_idx, tok in enumerate(lat_tokens):
-                    if tok.endswith("nagar") or tok.endswith("pur"):
-                        alt = list(lat_tokens)
-                        alt[tok_idx] = tok + "a"
-                        alt_joined = " ".join(alt)
-                        add(alt_joined)
-                        add_initial_variants(alt_joined)
+                add_word_and_suffix_variants(latin)
 
     # Try word-level Bengaluru spelling variants (e.g. "indiranagar" -> "indiranagara").
-    tokens = norm.split()
-    replaced_tokens = [_WORD_EQUIVALENTS.get(tok, tok) for tok in tokens]
-    if replaced_tokens != tokens:
-        joined = " ".join(replaced_tokens)
-        alias2 = STOP_ALIASES.get(joined)
-        if alias2:
-            add(alias2)
-        add(joined)
-        add_initial_variants(joined)
-
-    # Also handle common suffix rules (e.g. "*nagar" -> "*nagara", "*pur" -> "*pura").
-    suffix_tokens: list[str] = []
-    for tok in replaced_tokens:
-        if tok.endswith("nagar"):
-            suffix_tokens.append(tok + "a")
-        elif tok.endswith("pur"):
-            suffix_tokens.append(tok + "a")
-        else:
-            suffix_tokens.append(tok)
-    if suffix_tokens != replaced_tokens:
-        joined_sfx = " ".join(suffix_tokens)
-        add(joined_sfx)
-        add_initial_variants(joined_sfx)
+    add_word_and_suffix_variants(norm)
 
     return variants
 

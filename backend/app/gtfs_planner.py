@@ -435,50 +435,21 @@ def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
     """
     candidates = conn.execute(sql, params).fetchall()
 
-    # Translation lookup for stops matched via translations table.
-    cand_ids = [r["stop_id"] for r in candidates]
-    translations_by_stop: dict[str, list[str]] = defaultdict(list)
-    if cand_ids:
-        placeholders = ",".join("?" for _ in cand_ids)
+    def load_translations(stop_ids: list[str]) -> dict[str, list[str]]:
+        tmap: dict[str, list[str]] = defaultdict(list)
+        if not stop_ids:
+            return tmap
+        placeholders = ",".join("?" for _ in stop_ids)
         for trow in conn.execute(
             f"""
             SELECT record_id, translation_norm
             FROM translations
             WHERE table_name = 'stops' AND field_name = 'stop_name' AND record_id IN ({placeholders})
             """,
-            cand_ids,
+            stop_ids,
         ):
-            translations_by_stop[trow["record_id"]].append(trow["translation_norm"])
-
-    # Safe fuzzy fallback when LIKE produced zero candidates (never matching only on generic "Nagar").
-    fuzzy_matched_ids: set[str] = set()
-    if not candidates:
-        all_rows = conn.execute(
-            """
-            SELECT stop_id, stop_name_norm, kannada_name_norm
-            FROM stops
-            WHERE trip_count > 0 AND COALESCE(location_type, '') != '1'
-            """
-        ).fetchall()
-        norm_to_ids: dict[str, list[str]] = defaultdict(list)
-        for r in all_rows:
-            if r["stop_name_norm"]:
-                norm_to_ids[r["stop_name_norm"]].append(r["stop_id"])
-            if r["kannada_name_norm"]:
-                norm_to_ids[r["kannada_name_norm"]].append(r["stop_id"])
-        close_norms = _fuzzy_match_distinctive_stop_norms(variants, norm_to_ids)
-        matched_ids: list[str] = []
-        for cn in close_norms:
-            for sid in norm_to_ids[cn]:
-                if sid not in matched_ids:
-                    matched_ids.append(sid)
-        fuzzy_matched_ids = set(matched_ids[:40])
-        if matched_ids:
-            placeholders = ",".join("?" for _ in matched_ids[:40])
-            candidates = conn.execute(
-                f"SELECT * FROM stops WHERE stop_id IN ({placeholders}) ORDER BY trip_count DESC",
-                matched_ids[:40],
-            ).fetchall()
+            tmap[trow["record_id"]].append(trow["translation_norm"])
+        return tmap
 
     variant_distinctive = [set(_distinctive_tokens(v)) for v in variants if _distinctive_tokens(v)]
 
@@ -496,7 +467,11 @@ def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
                 return True
         return False
 
-    def score_row(row: Any) -> Optional[tuple[int, int, int, int, str, str]]:
+    def score_row(
+        row: Any,
+        translations_by_stop: dict[str, list[str]],
+        fuzzy_matched_ids: set[str],
+    ) -> Optional[tuple[int, int, int, int, str, str]]:
         sid = row["stop_id"]
         scode = row["stop_code"] or ""
         snorm = row["stop_name_norm"] or ""
@@ -564,11 +539,50 @@ def search_stops(conn: Any, query: str, limit: int = 10) -> list[StopRecord]:
 
         return (tier, -distinctive_hits, -int(row["trip_count"] or 0), len(row["stop_name"]), row["stop_name"], sid)
 
-    scored_rows: list[tuple[tuple[int, int, int, int, str, str], Any]] = []
-    for row in candidates:
-        key = score_row(row)
-        if key is not None:
-            scored_rows.append((key, row))
+    def score_candidates(
+        rows: list[Any],
+        fuzzy_ids: set[str],
+    ) -> list[tuple[tuple[int, int, int, int, str, str], Any]]:
+        tmap = load_translations([r["stop_id"] for r in rows])
+        scored: list[tuple[tuple[int, int, int, int, str, str], Any]] = []
+        for row in rows:
+            key = score_row(row, tmap, fuzzy_ids)
+            if key is not None:
+                scored.append((key, row))
+        return scored
+
+    scored_rows = score_candidates(candidates, set())
+
+    # Safe fuzzy fallback when LIKE produced zero valid matches (either no SQL rows or only mid-word LIKE artifacts).
+    if not scored_rows:
+        all_rows = conn.execute(
+            """
+            SELECT stop_id, stop_name_norm, kannada_name_norm
+            FROM stops
+            WHERE trip_count > 0 AND COALESCE(location_type, '') != '1'
+            """
+        ).fetchall()
+        norm_to_ids: dict[str, list[str]] = defaultdict(list)
+        for r in all_rows:
+            if r["stop_name_norm"]:
+                norm_to_ids[r["stop_name_norm"]].append(r["stop_id"])
+            if r["kannada_name_norm"]:
+                norm_to_ids[r["kannada_name_norm"]].append(r["stop_id"])
+        close_norms = _fuzzy_match_distinctive_stop_norms(variants, norm_to_ids)
+        matched_ids: list[str] = []
+        for cn in close_norms:
+            for sid in norm_to_ids[cn]:
+                if sid not in matched_ids:
+                    matched_ids.append(sid)
+        if matched_ids:
+            bounded_fuzzy_ids = matched_ids[:40]
+            placeholders = ",".join("?" for _ in bounded_fuzzy_ids)
+            fuzzy_candidates = conn.execute(
+                f"SELECT * FROM stops WHERE stop_id IN ({placeholders}) ORDER BY trip_count DESC",
+                bounded_fuzzy_ids,
+            ).fetchall()
+            scored_rows = score_candidates(fuzzy_candidates, set(bounded_fuzzy_ids))
+
     scored_rows.sort(key=lambda item: item[0])
     ranked = [item[1] for item in scored_rows[:bounded_limit]]
     return _attach_duplicate_counts(conn, ranked)

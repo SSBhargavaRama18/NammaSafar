@@ -823,14 +823,17 @@ export default function App() {
   }
 
   useEffect(() => {
+    if (sharedToken) return undefined;
     let active = true;
     let pollTimer: number | null = null;
     let pollCount = 0;
+    let errorRetryCount = 0;
 
     const loadHealth = () => {
       fetchHealth()
         .then((data) => {
           if (!active) return;
+          errorRetryCount = 0;
           setGtfsHealth(data);
           if (data.gtfs_ready) {
             setError((prev) =>
@@ -840,7 +843,9 @@ export default function App() {
               prev && prev.toLowerCase().includes('gtfs') ? '' : prev,
             );
             setStatus((prev) =>
-              prev === 'GTFS setup required' || prev === 'Importing BMTC GTFS…'
+              prev === 'GTFS setup required' ||
+              prev === 'Importing BMTC GTFS…' ||
+              prev === 'Waking backend server…'
                 ? 'Ready when you are'
                 : prev,
             );
@@ -848,8 +853,11 @@ export default function App() {
           }
           if (data.status === 'importing') {
             setStatus('Importing BMTC GTFS…');
+            setError((prev) =>
+              prev && prev.toLowerCase().includes('gtfs') ? '' : prev,
+            );
             if (data.message) setConfirmText(data.message);
-            if (pollCount < 60) {
+            if (pollCount < 225) {
               pollCount += 1;
               pollTimer = window.setTimeout(loadHealth, 4000);
             }
@@ -859,12 +867,28 @@ export default function App() {
           }
         })
         .catch(() => {
-          // Backend health check failure will surface on route search if unreachable.
+          if (!active) return;
+          if (errorRetryCount < 24) {
+            errorRetryCount += 1;
+            setStatus((prev) =>
+              prev === 'Ready when you are' ? 'Waking backend server…' : prev,
+            );
+            pollTimer = window.setTimeout(loadHealth, 5000);
+          }
         });
     };
 
     loadHealth();
 
+    return () => {
+      active = false;
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+      }
+    };
+  }, [sharedToken]);
+
+  useEffect(() => {
     const syncVoices = () => {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         setAvailableVoices(window.speechSynthesis.getVoices());
@@ -876,10 +900,6 @@ export default function App() {
     }
 
     return () => {
-      active = false;
-      if (pollTimer !== null) {
-        window.clearTimeout(pollTimer);
-      }
       terminateActiveRecognition();
       stopAudioPlayback();
       for (const cachedUrl of ttsAudioCacheRef.current.values()) {
@@ -3412,9 +3432,11 @@ export default function App() {
 
   const headerStatusText = gtfsHealth?.gtfs_ready
     ? 'BMTC GTFS ready'
-    : gtfsHealth
-      ? 'Setup needed'
-      : 'Connecting…';
+    : gtfsHealth?.status === 'importing'
+      ? 'Importing GTFS…'
+      : gtfsHealth
+        ? 'Setup needed'
+        : 'Connecting…';
 
   const currentSpokenSummary = getActiveSummaryText(lastPlanResult, selectedRoute, recoveryMode);
 
@@ -4526,15 +4548,26 @@ export default function App() {
 
             <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 12, fontSize: 12.5, color: '#4A5056', lineHeight: 1.5 }}>
               <p style={{ margin: 0 }}>
-                {(gtfsHealth?.data_notice ||
-                  'Community-maintained static BMTC GTFS schedule data (ODbL). NammaSafar is independent and not affiliated with BMTC.'
+                {(gtfsHealth?.status === 'importing'
+                  ? gtfsHealth.message || gtfsHealth.data_notice || 'Importing BMTC GTFS schedule database into SQLite… Routes will enable automatically once ready.'
+                  : gtfsHealth?.data_notice ||
+                    'Community-maintained static BMTC GTFS schedule data (ODbL). NammaSafar is independent and not affiliated with BMTC.'
                 ).replace(/SafarSaathi/g, 'NammaSafar')}
               </p>
 
               <div className="font-mono-code" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10, borderRadius: 12, background: '#F7F5F0', padding: 12, fontSize: 11 }}>
                 <div>
                   <div style={{ fontSize: 9.5, color: '#787F87' }}>STATUS / MODE</div>
-                  <strong style={{ color: '#0F766E' }}>{gtfsHealth?.gtfs_ready ? 'READY' : 'SETUP NEEDED'} ({gtfsHealth?.mode || 'unknown'})</strong>
+                  <strong style={{ color: gtfsHealth?.gtfs_ready ? '#0F766E' : '#B45309' }}>
+                    {gtfsHealth?.gtfs_ready
+                      ? 'READY'
+                      : gtfsHealth?.status === 'importing'
+                        ? 'IMPORTING'
+                        : gtfsHealth
+                          ? 'SETUP NEEDED'
+                          : 'CONNECTING'}{' '}
+                    ({gtfsHealth?.status === 'importing' ? 'bootstrapping' : gtfsHealth?.mode || 'unknown'})
+                  </strong>
                 </div>
                 <div>
                   <div style={{ fontSize: 9.5, color: '#787F87' }}>SERVICE WINDOW</div>

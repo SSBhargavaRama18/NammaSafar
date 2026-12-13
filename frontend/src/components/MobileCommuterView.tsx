@@ -669,7 +669,7 @@ export const MobileCommuterView: React.FC<MobileCommuterViewProps> = ({
               }}
             >
               <span className={gtfsHealth?.gtfs_ready ? 'status-dot-green' : 'status-dot-amber'} />
-              <span>{gtfsHealth?.gtfs_ready ? 'GTFS READY' : 'CHECK GTFS'}</span>
+              <span>{gtfsHealth?.gtfs_ready ? 'GTFS READY' : gtfsHealth?.status === 'importing' ? 'IMPORTING' : 'CHECK GTFS'}</span>
               <Info size={10} />
             </button>
           </div>

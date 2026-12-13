@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import zipfile
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query
@@ -421,6 +422,18 @@ def _parse_cors_origins() -> list[str]:
     ]
 
 
+def _cleanup_stale_bootstrap_files(db_path: Path, zip_path: Path) -> None:
+    """Remove leftover temp/part files from interrupted imports so ephemeral disks do not fill up."""
+    for folder, prefix in ((db_path.parent, f"{db_path.name}.tmp."), (zip_path.parent, f"{zip_path.name}.part.")):
+        if not folder.exists():
+            continue
+        for stale in folder.glob(f"{prefix}*"):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _run_background_gtfs_bootstrap(app_instance: FastAPI) -> None:
     bootstrap: dict[str, Any] = app_instance.state.gtfs_bootstrap
     db_path = _resolve_db_path(app_instance)
@@ -428,7 +441,11 @@ def _run_background_gtfs_bootstrap(app_instance: FastAPI) -> None:
     feed_url = os.environ.get("SAFARSAATHI_GTFS_URL", SOURCE_FEED_URL).strip() or SOURCE_FEED_URL
 
     try:
+        _cleanup_stale_bootstrap_files(db_path, zip_path)
         downloaded_from: Optional[str] = None
+        if zip_path.exists() and not zipfile.is_zipfile(zip_path):
+            LOGGER.warning("Removing corrupted GTFS archive at %s before re-downloading", zip_path)
+            zip_path.unlink(missing_ok=True)
         if not zip_path.exists():
             bootstrap["stage"] = "downloading"
             LOGGER.info("Downloading BMTC GTFS feed to %s", zip_path)
@@ -490,15 +507,17 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             if bootstrap.get("state") == "importing":
                 stage = bootstrap.get("stage") or "importing"
                 payload["status"] = "importing"
-                payload["message"] = (
+                status_msg = (
                     "Downloading BMTC GTFS schedule feed for first run... The app will be ready shortly."
                     if stage == "downloading"
                     else "Importing BMTC GTFS schedule database into SQLite... Routes will enable automatically in a moment."
                 )
+                payload["message"] = status_msg
+                payload["data_notice"] = status_msg
             elif bootstrap.get("state") == "error" and bootstrap.get("error"):
-                payload["message"] = (
-                    f"{payload.get('message', '')} Auto-bootstrap error: {bootstrap['error']}"
-                ).strip()
+                err_msg = f"{payload.get('message', '')} Auto-bootstrap error: {bootstrap['error']}".strip()
+                payload["message"] = err_msg
+                payload["data_notice"] = err_msg
         return payload
 
     @application.get("/api/stops/search")
